@@ -1,0 +1,177 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0
+// https://mozilla.org/MPL/2.0/
+//
+// ════════════════════════════════════════════════════════════════════════════════
+//  EMA-Trend · Bollinger Exhaustion · RSI Rejection — Mean-Reversion Strategy
+// ────────────────────────────────────────────────────────────────────────────────
+//  Built for high-volatility instruments (XAUUSD, US100, crypto).
+//
+//  Logic:
+//    1. Trend filter   : close vs 200 EMA sets the only allowed direction.
+//    2. Setup          : the PREVIOUS candle pierced the outer Bollinger Band
+//                        (BB 20, 2.2σ) → volatility exhaustion.
+//    3. Trigger        : the PREVIOUS candle's RSI(14) was beyond 28 / 72 AND the
+//                        CURRENT candle closes back inside the bands with a
+//                        directional body (bullish for longs, bearish for shorts).
+//    4. Exits          : ATR(14) based — SL 2.2×ATR, TP 1.7×ATR from the entry close.
+//
+//  Non-repainting guarantees:
+//    • No request.security() calls at all (so no lookahead, no HTF leakage).
+//    • No negative offsets / future-bar references; only [0] and [1] history.
+//    • calc_on_every_tick = false  → script evaluates once per bar, at close.
+//    • Signals additionally gated by barstate.isconfirmed.
+//    • process_orders_on_close = true → entry fills at the signal bar's close,
+//      the same price used to compute the SL / TP levels.
+// ════════════════════════════════════════════════════════════════════════════════
+
+//@version=5
+strategy(title                   = "EMA Trend + BB Exhaustion + RSI Rejection",
+         shorttitle              = "BB-RSI Exhaustion",
+         overlay                 = true,
+         pyramiding              = 0,            // one position at a time
+         calc_on_every_tick      = false,        // evaluate on bar close only
+         process_orders_on_close = true,         // fill entries at the signal close
+         default_qty_type        = strategy.percent_of_equity,
+         default_qty_value       = 10,
+         initial_capital         = 10000,
+         commission_type         = strategy.commission.percent,
+         commission_value        = 0.02,
+         slippage                = 2,
+         max_labels_count        = 500)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// 1. INPUTS
+// ════════════════════════════════════════════════════════════════════════════════
+grpTrend = "1 · Trend Filter"
+emaLen   = input.int(200, "EMA Length", minval = 1, group = grpTrend)
+
+grpBB    = "2 · Bollinger Bands (Exhaustion Setup)"
+bbLen    = input.int(20, "BB Length", minval = 1, group = grpBB)
+bbMult   = input.float(2.2, "BB Multiplier (σ)", minval = 0.1, step = 0.1, group = grpBB)
+bbSrc    = input.source(close, "BB Source", group = grpBB)
+
+grpRSI   = "3 · RSI (Momentum Trigger)"
+rsiLen   = input.int(14, "RSI Length", minval = 1, group = grpRSI)
+rsiOS    = input.float(28.0, "Oversold Threshold", minval = 1, maxval = 50, step = 0.5, group = grpRSI)
+rsiOB    = input.float(72.0, "Overbought Threshold", minval = 50, maxval = 99, step = 0.5, group = grpRSI)
+
+grpRisk  = "4 · Risk Management (ATR)"
+atrLen   = input.int(14, "ATR Length", minval = 1, group = grpRisk)
+slMult   = input.float(2.2, "Stop Loss (× ATR)", minval = 0.1, step = 0.1, group = grpRisk)
+tpMult   = input.float(1.7, "Take Profit (× ATR)", minval = 0.1, step = 0.1, group = grpRisk)
+
+grpDir   = "5 · Trade Direction"
+allowLong  = input.bool(true, "Enable Longs", group = grpDir)
+allowShort = input.bool(true, "Enable Shorts", group = grpDir)
+
+grpVis   = "6 · Visuals"
+showBB     = input.bool(true, "Show Bollinger Bands", group = grpVis)
+showLevels = input.bool(true, "Show Active SL / TP Levels", group = grpVis)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// 2. INDICATOR CALCULATIONS (current chart timeframe only — no request.security)
+// ════════════════════════════════════════════════════════════════════════════════
+emaTrend = ta.ema(close, emaLen)
+
+[bbBasis, bbUpper, bbLower] = ta.bb(bbSrc, bbLen, bbMult)
+
+rsiVal = ta.rsi(close, rsiLen)
+atrVal = ta.atr(atrLen)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// 3. SIGNAL CONDITIONS
+//    Every comparison uses either the current closed bar [0] or the prior bar [1].
+//    The prior bar's wick is compared to the prior bar's band value, so nothing
+//    is evaluated against data that did not exist at that time.
+// ════════════════════════════════════════════════════════════════════════════════
+
+// 3a. Trend filter (macro bias)
+trendUp   = close > emaTrend
+trendDown = close < emaTrend
+
+// 3b. Volatility exhaustion — previous candle pierced the outer band
+setupLong  = low[1]  < bbLower[1]
+setupShort = high[1] > bbUpper[1]
+
+// 3c. Momentum — previous candle's RSI was in the extreme zone
+rsiWasOS = rsiVal[1] < rsiOS
+rsiWasOB = rsiVal[1] > rsiOB
+
+// 3d. Rejection — current candle closes back inside the bands with a directional body
+closedInside = close > bbLower and close < bbUpper
+bullBody     = close > open
+bearBody     = close < open
+
+// 3e. Data readiness — avoid signals before every indicator has enough history
+dataReady = not na(emaTrend) and not na(bbUpper) and not na(rsiVal[1]) and not na(atrVal)
+
+// 3f. Flat-only gate (no pyramiding, no reversals while a trade is open)
+isFlat = strategy.position_size == 0
+
+// 3g. Final, bar-close-confirmed signals
+longSignal  = barstate.isconfirmed and dataReady and isFlat and allowLong  and
+              trendUp   and setupLong  and rsiWasOS and closedInside and bullBody
+shortSignal = barstate.isconfirmed and dataReady and isFlat and allowShort and
+              trendDown and setupShort and rsiWasOB and closedInside and bearBody
+
+// ════════════════════════════════════════════════════════════════════════════════
+// 4. ORDER EXECUTION & RISK MANAGEMENT
+//    Levels are frozen at the signal bar (entry close ± ATR multiple) and stored
+//    in `var` series so they never drift while the trade is open.
+// ════════════════════════════════════════════════════════════════════════════════
+var float slLevel = na
+var float tpLevel = na
+
+if longSignal
+    slLevel := close - atrVal * slMult
+    tpLevel := close + atrVal * tpMult
+    strategy.entry("Long", strategy.long, comment = "BUY")
+    strategy.exit("Long Exit", from_entry = "Long", stop = slLevel, limit = tpLevel,
+                  comment_loss = "SL", comment_profit = "TP")
+
+if shortSignal
+    slLevel := close + atrVal * slMult
+    tpLevel := close - atrVal * tpMult
+    strategy.entry("Short", strategy.short, comment = "SELL")
+    strategy.exit("Short Exit", from_entry = "Short", stop = slLevel, limit = tpLevel,
+                  comment_loss = "SL", comment_profit = "TP")
+
+// Clear stored levels once flat and no new signal fired on this bar
+if isFlat and not longSignal and not shortSignal
+    slLevel := na
+    tpLevel := na
+
+// ════════════════════════════════════════════════════════════════════════════════
+// 5. ALERTS (fire once per confirmed bar — strategy-compatible alert())
+// ════════════════════════════════════════════════════════════════════════════════
+if longSignal
+    alert(syminfo.ticker + " BUY @ " + str.tostring(close, format.mintick) +
+          " | SL " + str.tostring(slLevel, format.mintick) +
+          " | TP " + str.tostring(tpLevel, format.mintick), alert.freq_once_per_bar_close)
+if shortSignal
+    alert(syminfo.ticker + " SELL @ " + str.tostring(close, format.mintick) +
+          " | SL " + str.tostring(slLevel, format.mintick) +
+          " | TP " + str.tostring(tpLevel, format.mintick), alert.freq_once_per_bar_close)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// 6. PLOTTING
+// ════════════════════════════════════════════════════════════════════════════════
+
+// 6a. Trend EMA
+plot(emaTrend, "200 EMA", color = color.new(color.orange, 0), linewidth = 2)
+
+// 6b. Bollinger Bands with a subtle background fill
+pUpper = plot(showBB ? bbUpper : na, "BB Upper", color = color.new(color.teal, 40))
+pLower = plot(showBB ? bbLower : na, "BB Lower", color = color.new(color.teal, 40))
+plot(showBB ? bbBasis : na, "BB Basis", color = color.new(color.gray, 50), style = plot.style_line)
+fill(pUpper, pLower, color = color.new(color.teal, 92), title = "BB Fill")
+
+// 6c. BUY / SELL labels (drawn on the confirmed signal bar only)
+plotshape(longSignal, "BUY", shape.labelup, location.belowbar,
+          color = color.new(color.green, 0), textcolor = color.white, text = "BUY", size = size.small)
+plotshape(shortSignal, "SELL", shape.labeldown, location.abovebar,
+          color = color.new(color.red, 0), textcolor = color.white, text = "SELL", size = size.small)
+
+// 6d. Active Stop-Loss / Take-Profit levels while a trade is open
+plot(showLevels ? slLevel : na, "Stop Loss",   color = color.new(color.red, 0),   style = plot.style_linebr, linewidth = 1)
+plot(showLevels ? tpLevel : na, "Take Profit", color = color.new(color.green, 0), style = plot.style_linebr, linewidth = 1)
