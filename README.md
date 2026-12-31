@@ -35,3 +35,7 @@
 
 Price-data CSV files are not included in the `trading/` projects.
 `trading/tradingview-indicators/ICT_SMC_Combined.pine` is based on work by LuxAlgo, licensed CC BY-NC-SA 4.0.
+
+## Third-party
+
+`third-party/vibe-trading` is an unmodified copy of [HKUDS/Vibe-Trading](https://github.com/HKUDS/Vibe-Trading) at commit `d456025`. It is not my work; it is by the Vibe-Trading contributors under the MIT License included in that folder.
