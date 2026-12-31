@@ -1,0 +1,4 @@
+<resources>
+
+    <style name="Theme.KCAALERT" parent="Theme.MaterialComponents.Light" />
+</resources>
