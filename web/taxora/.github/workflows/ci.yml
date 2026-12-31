@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: avalara
+          POSTGRES_PASSWORD: avalara_ci_password
+          POSTGRES_DB: kenyan_avalara_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U avalara"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://avalara:avalara_ci_password@localhost:5432/kenyan_avalara_test
+      JWT_ACCESS_SECRET: ci_test_secret_access
+      JWT_REFRESH_SECRET: ci_test_secret_refresh
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - run: pnpm install
+
+      - run: pnpm migrate:generate
+
+      # Applies the committed migrations to a fresh DB. A broken migration
+      # fails CI instead of a later deploy.
+      - run: pnpm migrate:deploy
+
+      # Permissions + VAT rules are seed data; signup/invoice tests need them.
+      - run: pnpm db:seed
+
+      - run: pnpm test:api
+      - run: pnpm test:e2e

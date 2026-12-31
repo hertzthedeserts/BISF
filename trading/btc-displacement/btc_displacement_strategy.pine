@@ -1,0 +1,114 @@
+//@version=6
+// =============================================================================
+// BTC DISPLACEMENT MODEL - STRATEGY (for TradingView's Strategy Tester)
+// Use on: BITSTAMP:BTCUSD, 4-hour chart, normal candles. Paper trading only.
+//
+// Same rules as btc_displacement_indicator.pine and backtest_check.py.
+//
+// READING THE RESULTS IN R
+//   Every trade risks the same dollars: 1000 x 0.5% = $5, so $5 = 1R.
+//   Divide a trade's net profit by 5 to get its result in R after costs.
+//
+// SETTINGS IN THE LINE BELOW
+//   commission 0.05       = 0.05% per side
+//   calc_on_every_tick    = false: only closed candles are used
+//   process_orders_on_close = false: entries fill at the next candle's open
+//   pyramiding = 1        = one open trade at most. The code also checks this itself.
+//   margin 0              = no simulated margin calls (they are not in the rules)
+// =============================================================================
+strategy("BTC Displacement Model - Strategy (paper trading)", shorttitle = "BTC Displacement Strategy", overlay = true, initial_capital = 1000, currency = currency.USD, commission_type = strategy.commission.percent, commission_value = 0.05, slippage = 0, pyramiding = 1, margin_long = 0, margin_short = 0, calc_on_every_tick = false, process_orders_on_close = false)
+
+// -----------------------------------------------------------------------------
+// 1. INPUTS (the cost per side is in the strategy's Properties tab)
+// -----------------------------------------------------------------------------
+string G1 = "Signal rules"
+int    atrLen        = input.int(14, "ATR length", minval = 1, group = G1)
+int    emaLen        = input.int(50, "EMA length", minval = 1, group = G1)
+float  bodyAtrMult   = input.float(1.5, "Body must be bigger than this many ATRs", minval = 0, step = 0.1, group = G1)
+float  bodyRangeMult = input.float(0.65, "Body must be bigger than this share of the range", minval = 0, maxval = 1, step = 0.05, group = G1)
+int    waitBars      = input.int(12, "Same direction allowed again on candle number", minval = 1, group = G1)
+int    warmupBars    = input.int(220, "Candles to skip at the start of history", minval = 0, group = G1)
+
+string G2 = "Trade rules"
+float  stopAtrMult = input.float(1.5, "Stop distance in ATRs", minval = 0.1, step = 0.1, group = G2)
+int    holdBars    = input.int(12, "Exit at the close of candle number (entry candle = 1)", minval = 1, group = G2)
+
+string G3 = "Position size"
+float  accountSize = input.float(1000, "Account size (USD)", minval = 1, group = G3)
+float  riskPct     = input.float(0.5, "Risk per trade (%)", minval = 0.01, step = 0.1, group = G3)
+
+// -----------------------------------------------------------------------------
+// 2. IS THIS THE RIGHT CHART?
+// -----------------------------------------------------------------------------
+bool isFourHour = timeframe.in_seconds() == 4 * 60 * 60
+bool chartOk    = isFourHour and chart.is_standard
+
+var table warningTable = table.new(position.middle_center, 1, 1)
+if barstate.islast and not chartOk
+    warningTable.cell(0, 0, "WRONG CHART\nUse normal candles on the 4-hour (4h) timeframe.\nTrading is switched off.", text_color = color.white, bgcolor = color.red, text_size = size.large)
+
+// -----------------------------------------------------------------------------
+// 3. BASIC NUMBERS FOR EACH CANDLE
+// -----------------------------------------------------------------------------
+float atr         = ta.atr(atrLen)          // Wilder smoothing, includes this candle
+float emaLine     = ta.ema(close, emaLen)
+float body        = math.abs(close - open)
+float candleRange = high - low
+bool  bigBody     = body > bodyAtrMult * atr and body > bodyRangeMult * candleRange
+
+// -----------------------------------------------------------------------------
+// 4. 48-HOUR EXIT
+// -----------------------------------------------------------------------------
+// This script runs at each candle's close. The entry candle is number 1, so
+// the 12th candle is entry_bar_index + 11.
+// "immediately = true" fills at THIS close. Without it the exit would wait for
+// the next candle's open, because process_orders_on_close is false.
+bool inTrade  = strategy.position_size != 0
+bool timeExit = false
+
+if inTrade
+    int candleNumber = bar_index - strategy.opentrades.entry_bar_index(0) + 1
+    if candleNumber >= holdBars
+        timeExit := true
+        strategy.close_all(comment = "Time exit", immediately = true)
+
+// A stop that was hit during this candle has already set the position to zero.
+bool isFree = not inTrade or timeExit
+
+// -----------------------------------------------------------------------------
+// 5. LOOK FOR A NEW SIGNAL AND PLACE THE ORDERS
+// -----------------------------------------------------------------------------
+// Last counted raw signal in each direction
+var int lastBuyBar  = na
+var int lastSellBar = na
+
+if barstate.isconfirmed and chartOk and bar_index >= warmupBars and bigBody
+    int side       = close > open ? 1 : -1
+    int lastSignal = side == 1 ? lastBuyBar : lastSellBar
+
+    // None of the previous 11 candles may hold a counted signal in this direction
+    if na(lastSignal) or bar_index - lastSignal >= waitBars
+        // Counted: restart this direction's wait, even if it is rejected below
+        if side == 1
+            lastBuyBar := bar_index
+        else
+            lastSellBar := bar_index
+
+        bool trendOk = side == 1 ? close > emaLine : close < emaLine
+        if trendOk and isFree
+            float stopDist = stopAtrMult * atr
+            float quantity = accountSize * riskPct / 100 / stopDist
+            // Each trade gets its own name, so a stop can never attach to another trade
+            string tradeId = (side == 1 ? "BUY " : "SELL ") + str.tostring(bar_index)
+
+            // Fills at the next candle's open
+            strategy.entry(tradeId, side == 1 ? strategy.long : strategy.short, qty = quantity)
+
+            // "loss" is measured in ticks from the REAL entry price. Placing it now
+            // means the stop already protects the entry candle. It never moves.
+            strategy.exit("Stop " + tradeId, from_entry = tradeId, loss = stopDist / syminfo.mintick, comment_loss = "Stop")
+
+// -----------------------------------------------------------------------------
+// 6. PLOT
+// -----------------------------------------------------------------------------
+plot(emaLine, "EMA", color = color.orange, linewidth = 2)

@@ -1,0 +1,3 @@
+Receipt No.,Completion Time,Initiation Time,Details,Transaction Status,Paid In,Withdrawn,Balance,Balance Confirmed,Reason Type,Other Party Info,Linked Transaction ID,A/C No.
+SKD1BARK01,2026-11-08 19:30:12,2026-11-08 19:30:11,Pay Bill from 254722***101 - BARAKA AGROVET,Completed,"8,000.00",,"25,067.00",true,Pay Bill Online,254722***101 - BARAKA AGROVET,,INV-000003
+SKD1BARK02,2026-11-08 19:45:40,2026-11-08 19:45:39,Pay Bill from 254722***101 - BARAKA AGROVET,Completed,"5,920.00",,"30,987.00",true,Pay Bill Online,254722***101 - BARAKA AGROVET,,baraka

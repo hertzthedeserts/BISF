@@ -1,0 +1,209 @@
+// ═══════════════════════════════════════════════════════════════
+// TRIPLE CONFLUENCE TREND STRATEGY
+// Author  : Generated for Dan
+// Version : Pine Script v5
+// Logic   : EMA Trend Stack + RSI Momentum Filter + ATR Dynamic SL/TP
+// Best on : 1H / 4H crypto & forex pairs
+// ═══════════════════════════════════════════════════════════════
+
+//@version=5
+strategy(
+     title             = "Triple Confluence Trend Strategy",
+     shorttitle        = "TCTS",
+     overlay           = true,
+     initial_capital   = 10000,
+     default_qty_type  = strategy.percent_of_equity,
+     default_qty_value = 10,
+     commission_type   = strategy.commission.percent,
+     commission_value  = 0.05,
+     slippage          = 2,
+     max_bars_back     = 500
+ )
+
+// ─────────────────────────────────────────────
+// INPUTS
+// ─────────────────────────────────────────────
+grp1 = "═══ EMA Settings ═══"
+ema_fast   = input.int(21,  "Fast EMA",   minval=5,  group=grp1)
+ema_mid    = input.int(50,  "Mid EMA",    minval=10, group=grp1)
+ema_slow   = input.int(200, "Slow EMA",   minval=50, group=grp1)
+
+grp2 = "═══ RSI Settings ═══"
+rsi_len    = input.int(14,  "RSI Length", minval=5,  group=grp2)
+rsi_ob     = input.int(70,  "Overbought", minval=60, group=grp2)
+rsi_os     = input.int(30,  "Oversold",   maxval=40, group=grp2)
+
+grp3 = "═══ ATR / Risk Settings ═══"
+atr_len    = input.int(14,   "ATR Length",       minval=5,  group=grp3)
+sl_mult    = input.float(1.5,"SL Multiplier",    minval=0.5, step=0.1, group=grp3)
+tp_mult    = input.float(3.0,"TP Multiplier",    minval=1.0, step=0.1, group=grp3)
+trail_atr  = input.float(2.0,"Trail ATR Multi",  minval=0.5, step=0.1, group=grp3)
+use_trail  = input.bool(true,"Use Trailing Stop", group=grp3)
+
+grp4 = "═══ Trade Filter ═══"
+use_session = input.bool(false, "London/NY Session Only", group=grp4)
+from_bar    = input.time(timestamp("2020-01-01"), "Backtest From", group=grp4)
+
+// ─────────────────────────────────────────────
+// CALCULATIONS
+// ─────────────────────────────────────────────
+
+// EMAs
+ema21  = ta.ema(close, ema_fast)
+ema50  = ta.ema(close, ema_mid)
+ema200 = ta.ema(close, ema_slow)
+
+// RSI
+rsi = ta.rsi(close, rsi_len)
+
+// ATR
+atr = ta.atr(atr_len)
+
+// Volume confirmation (above 20-bar average)
+vol_ok = volume > ta.sma(volume, 20)
+
+// Session filter (London 07:00–12:00 UTC + NY 13:00–17:00 UTC)
+in_session = not use_session or (
+     hour(time, "UTC") >= 7  and hour(time, "UTC") < 12 or
+     hour(time, "UTC") >= 13 and hour(time, "UTC") < 17
+ )
+
+// ─────────────────────────────────────────────
+// TREND CONDITIONS
+// ─────────────────────────────────────────────
+
+// Bullish stack: price > ema21 > ema50 > ema200
+bull_stack = close > ema21 and ema21 > ema50 and ema50 > ema200
+
+// Bearish stack: price < ema21 < ema50 < ema200
+bear_stack = close < ema21 and ema21 < ema50 and ema50 < ema200
+
+// EMA21 cross above/below EMA50 as entry trigger
+bull_cross = ta.crossover(ema21, ema50)
+bear_cross = ta.crossunder(ema21, ema50)
+
+// RSI momentum: not overbought on longs, not oversold on shorts
+rsi_long_ok  = rsi > 45 and rsi < rsi_ob
+rsi_short_ok = rsi < 55 and rsi > rsi_os
+
+// Pullback entry: price pulls back to ema21 in a bull stack
+bull_pullback = bull_stack and ta.crossover(close, ema21) and rsi > 40
+bear_pullback = bear_stack and ta.crossunder(close, ema21) and rsi < 60
+
+// ─────────────────────────────────────────────
+// ENTRY SIGNALS  (two modes: crossover OR pullback)
+// ─────────────────────────────────────────────
+
+long_signal  = (bull_cross and ema50 > ema200 and rsi_long_ok  or bull_pullback) and vol_ok and in_session and time >= from_bar
+short_signal = (bear_cross and ema50 < ema200 and rsi_short_ok or bear_pullback) and vol_ok and in_session and time >= from_bar
+
+// ─────────────────────────────────────────────
+// DYNAMIC SL / TP
+// ─────────────────────────────────────────────
+
+var float long_sl  = na
+var float long_tp  = na
+var float short_sl = na
+var float short_tp = na
+
+if long_signal and strategy.position_size == 0
+    long_sl := close - atr * sl_mult
+    long_tp := close + atr * tp_mult
+
+if short_signal and strategy.position_size == 0
+    short_sl := close + atr * sl_mult
+    short_tp := close - atr * tp_mult
+
+// ─────────────────────────────────────────────
+// STRATEGY ORDERS
+// ─────────────────────────────────────────────
+
+if long_signal and strategy.position_size == 0
+    strategy.entry("Long", strategy.long)
+
+if short_signal and strategy.position_size == 0
+    strategy.entry("Short", strategy.short)
+
+// Exits
+if strategy.position_size > 0
+    if use_trail
+        strategy.exit("Long Exit", "Long",
+             stop   = strategy.position_avg_price - atr * sl_mult,
+             limit  = long_tp,
+             trail_points  = atr * trail_atr / syminfo.mintick,
+             trail_offset  = atr * 0.5   / syminfo.mintick)
+    else
+        strategy.exit("Long Exit", "Long", stop=long_sl, limit=long_tp)
+
+if strategy.position_size < 0
+    if use_trail
+        strategy.exit("Short Exit", "Short",
+             stop   = strategy.position_avg_price + atr * sl_mult,
+             limit  = short_tp,
+             trail_points  = atr * trail_atr / syminfo.mintick,
+             trail_offset  = atr * 0.5   / syminfo.mintick)
+    else
+        strategy.exit("Short Exit", "Short", stop=short_sl, limit=short_tp)
+
+// Trend reversal exit — if stack flips, close immediately
+if strategy.position_size > 0 and bear_stack
+    strategy.close("Long", comment="Trend Flip")
+
+if strategy.position_size < 0 and bull_stack
+    strategy.close("Short", comment="Trend Flip")
+
+// ─────────────────────────────────────────────
+// VISUALS
+// ─────────────────────────────────────────────
+
+plot(ema21,  "EMA 21",  color=color.new(color.lime,   0), linewidth=1)
+plot(ema50,  "EMA 50",  color=color.new(color.orange, 0), linewidth=2)
+plot(ema200, "EMA 200", color=color.new(color.red,    0), linewidth=2)
+
+// Dynamic SL/TP lines for open positions
+plot(strategy.position_size > 0 ? long_sl : na,  "Long SL",  color=color.red,   style=plot.style_linebr, linewidth=1)
+plot(strategy.position_size > 0 ? long_tp : na,  "Long TP",  color=color.green, style=plot.style_linebr, linewidth=1)
+plot(strategy.position_size < 0 ? short_sl : na, "Short SL", color=color.red,   style=plot.style_linebr, linewidth=1)
+plot(strategy.position_size < 0 ? short_tp : na, "Short TP", color=color.green, style=plot.style_linebr, linewidth=1)
+
+// Entry arrows
+plotshape(long_signal  and strategy.position_size == 0, "Buy",  shape.labelup,   location.belowbar, color.lime,   text="L", textcolor=color.black, size=size.small)
+plotshape(short_signal and strategy.position_size == 0, "Sell", shape.labeldown, location.abovebar, color.red,    text="S", textcolor=color.white, size=size.small)
+
+// Background: bull/bear zone
+bgcolor(bull_stack ? color.new(color.green, 92) : bear_stack ? color.new(color.red, 92) : na, title="Trend Zone")
+
+// ─────────────────────────────────────────────
+// DASHBOARD TABLE
+// ─────────────────────────────────────────────
+
+var table dash = table.new(position.top_right, 2, 6,
+     bgcolor       = color.new(color.black, 20),
+     border_width  = 1,
+     border_color  = color.gray)
+
+if barstate.islast
+    wins  = strategy.wintrades
+    loss  = strategy.losstrades
+    total = strategy.closedtrades
+    wr    = total > 0 ? math.round(wins / total * 100, 1) : 0.0
+    pf    = strategy.grossprofit  > 0 and strategy.grossloss  > 0
+         ? math.round(strategy.grossprofit / math.abs(strategy.grossloss), 2)
+         : na
+
+    table.cell(dash, 0, 0, "METRIC",      text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 0, "VALUE",       text_color=color.silver, text_size=size.small)
+    table.cell(dash, 0, 1, "Net P&L",     text_color=color.white,  text_size=size.small)
+    table.cell(dash, 1, 1, str.tostring(math.round(strategy.netprofit, 2)),
+         text_color = strategy.netprofit >= 0 ? color.lime : color.red, text_size=size.small)
+    table.cell(dash, 0, 2, "Win Rate",    text_color=color.white,  text_size=size.small)
+    table.cell(dash, 1, 2, str.tostring(wr) + "%",
+         text_color = wr >= 50 ? color.lime : color.orange, text_size=size.small)
+    table.cell(dash, 0, 3, "Profit Factor", text_color=color.white, text_size=size.small)
+    table.cell(dash, 1, 3, na(pf) ? "N/A" : str.tostring(pf),
+         text_color = not na(pf) and pf >= 1.5 ? color.lime : color.orange, text_size=size.small)
+    table.cell(dash, 0, 4, "Trades",      text_color=color.white,  text_size=size.small)
+    table.cell(dash, 1, 4, str.tostring(total), text_color=color.white, text_size=size.small)
+    table.cell(dash, 0, 5, "Trend",       text_color=color.white,  text_size=size.small)
+    table.cell(dash, 1, 5, bull_stack ? "BULL 🟢" : bear_stack ? "BEAR 🔴" : "RANGE ⚪",
+         text_color=bull_stack ? color.lime : bear_stack ? color.red : color.gray, text_size=size.small)

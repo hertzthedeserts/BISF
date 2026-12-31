@@ -1,0 +1,81 @@
+//@version=5
+indicator("SMC Key Zones", overlay=true, max_boxes_count=50, max_lines_count=50, max_labels_count=50)
+
+// ─── INPUTS ───────────────────────────────────────────────────
+swing_len  = input.int(10,  "Swing Length",        minval=5, maxval=50)
+ob_mult    = input.float(1.5, "OB Impulse Strength", minval=1.0, maxval=3.0, step=0.1)
+fvg_extend = input.int(40,  "Zone Extension (bars)", minval=10, maxval=200)
+
+// ─── COLOURS ──────────────────────────────────────────────────
+bull_col = color.new(#00c853, 75)
+bear_col = color.new(#d50000, 75)
+fvg_b    = color.new(#00bcd4, 82)
+fvg_r    = color.new(#ff9800, 82)
+
+// ─── 1. ORDER BLOCKS (key S/D zones only) ────────────────────
+avg_rng = ta.sma(high - low, 20)
+
+// Bullish OB: last bearish candle before strong bullish impulse
+bull_ob = close[1] < open[1] and (close - open) > avg_rng * ob_mult and close > open
+// Bearish OB: last bullish candle before strong bearish impulse
+bear_ob = close[1] > open[1] and (open - close) > avg_rng * ob_mult and close < open
+
+if bull_ob
+    box.new(bar_index - 1, open[1], bar_index + fvg_extend, low[1],
+         bgcolor=bull_col, border_color=color.new(#00c853, 30), border_width=1)
+
+if bear_ob
+    box.new(bar_index - 1, high[1], bar_index + fvg_extend, open[1],
+         bgcolor=bear_col, border_color=color.new(#d50000, 30), border_width=1)
+
+// ─── 2. FAIR VALUE GAPS ───────────────────────────────────────
+bull_fvg = low > high[2]   // gap up
+bear_fvg = high < low[2]   // gap down
+
+if bull_fvg
+    box.new(bar_index - 2, low, bar_index + fvg_extend, high[2],
+         bgcolor=fvg_b, border_color=color.new(#00bcd4, 30), border_width=1)
+
+if bear_fvg
+    box.new(bar_index - 2, low[2], bar_index + fvg_extend, high,
+         bgcolor=fvg_r, border_color=color.new(#ff9800, 30), border_width=1)
+
+// ─── 3. LIQUIDITY LEVELS (EQH / EQL lines only) ──────────────
+ph = ta.pivothigh(high, swing_len, swing_len)
+pl = ta.pivotlow(low,  swing_len, swing_len)
+
+// Draw a clean horizontal line at each confirmed swing point
+if not na(ph)
+    line.new(bar_index - swing_len, ph, bar_index + fvg_extend, ph,
+         color=color.new(#ff1744, 50), style=line.style_dashed, width=1)
+
+if not na(pl)
+    line.new(bar_index - swing_len, pl, bar_index + fvg_extend, pl,
+         color=color.new(#00e676, 50), style=line.style_dashed, width=1)
+
+// ─── 4. STRUCTURE (single label, no lines) ────────────────────
+var float last_ph = na
+var float last_pl = na
+var bool  uptrend = true
+
+if not na(ph)
+    last_ph := ph
+if not na(pl)
+    last_pl := pl
+
+// CHoCH only — the most important structural signal
+if uptrend  and not na(last_pl) and ta.crossunder(close, last_pl)
+    uptrend := false
+    label.new(bar_index, low, "CHoCH ▼", color=color.new(#ff6d00,60),
+         textcolor=color.white, size=size.tiny, style=label.style_label_up)
+
+if not uptrend and not na(last_ph) and ta.crossover(close, last_ph)
+    uptrend := true
+    label.new(bar_index, high, "CHoCH ▲", color=color.new(#aa00ff,60),
+         textcolor=color.white, size=size.tiny, style=label.style_label_down)
+
+// ─── ALERTS ───────────────────────────────────────────────────
+alertcondition(bull_ob,  "Bull OB",  "Bullish Order Block formed")
+alertcondition(bear_ob,  "Bear OB",  "Bearish Order Block formed")
+alertcondition(bull_fvg, "Bull FVG", "Bullish Fair Value Gap")
+alertcondition(bear_fvg, "Bear FVG", "Bearish Fair Value Gap")

@@ -1,0 +1,249 @@
+//@version=5
+// dbtraders Swing Fib Multi-Asset v2.0
+// Trend-pullback rewrite of v1.2: trades the 0.382-0.618 retracement of a confirmed swing leg
+// in the 200 EMA trend direction, with a hard stop beyond the swing, 50% partial at 1R, stop to
+// breakeven, and the rest at 2R. Backtested defaults: 4H on XAUUSD / EURUSD / GBPUSD (see results.md).
+strategy("dbtraders Swing Fib Multi-Asset v2.0", overlay=true, initial_capital=1000,
+     default_qty_type=strategy.fixed, default_qty_value=1, pyramiding=0,
+     commission_type=strategy.commission.percent, commission_value=0.007, slippage=2,
+     margin_long=5, margin_short=5, calc_on_every_tick=false, process_orders_on_close=false,
+     max_lines_count=500)
+
+// --- Swing & Fibonacci Inputs ---
+pivotDepth    = input.int(0, "Pivot Offset / Left-Right Bars (0 = Auto 5)", minval=0, group="Swings")
+devPct        = input.float(0.60, "Swing Deviation % (When Auto-ATR OFF)", minval=0.05, step=0.05, group="Swings")
+useAtrAuto    = input.bool(true, "Auto-Scale Swing Deviation via ATR", group="Swings")
+atrLen        = input.int(14, "ATR Length", minval=1, group="Swings")
+atrMult       = input.float(3.0, "ATR Swing Multiplier", minval=0.5, step=0.1, group="Swings")
+fib1          = input.float(0.382, "Entry Zone Fib (shallow)", step=0.001, group="Swings")
+fib2          = input.float(0.618, "Entry Zone Fib (deep)", step=0.001, group="Swings")
+
+// --- Trend / Regime Filters ---
+use200Ema     = input.bool(true, "Filter Entries with 200 EMA Trend", group="Filters")
+emaLen        = input.int(200, "Trend EMA Length", minval=1, group="Filters")
+useStructure  = input.bool(false, "Require HH/HL (longs) or LL/LH (shorts) structure", group="Filters")
+adxLen        = input.int(14, "ADX Length", minval=1, group="Filters")
+adxMin        = input.float(0.0, "Min ADX to arm a setup (0 = off)", minval=0, step=1, group="Filters")
+useSession    = input.bool(false, "Trade Only Inside Session Window", group="Filters")
+sessionInput  = input.session("1130-1630", "Active Session Window (Chart TZ)", group="Filters")
+setupExpiry   = input.int(30, "Setup expiry (bars after swing confirm)", minval=1, group="Filters")
+minStopAtr    = input.float(0.5, "Min stop distance (ATR)", minval=0, step=0.1, group="Filters")
+maxStopAtr    = input.float(8.0, "Max stop distance (ATR)", minval=0.5, step=0.5, group="Filters")
+allowLongs    = input.bool(true, "Allow Longs", group="Filters")
+allowShorts   = input.bool(true, "Allow Shorts", group="Filters")
+
+// --- Risk & Exit Controls ---
+riskPct       = input.float(1.0, "Risk per trade (% of equity)", minval=0.1, maxval=10, step=0.1, group="Risk")
+maxLev        = input.float(20.0, "Max leverage cap (x equity)", minval=1, step=1, group="Risk")
+slAtr         = input.float(0.25, "Stop buffer beyond swing (x ATR)", minval=0, step=0.05, group="Risk")
+rrTarget      = input.float(2.0, "Final target (R multiple)", minval=0.5, step=0.1, group="Risk")
+partialPct    = input.int(50, "Partial take-profit size % (0 = off)", minval=0, maxval=100, group="Risk")
+partialR      = input.float(1.0, "Partial take-profit at (R)", minval=0.2, step=0.1, group="Risk")
+useBE         = input.bool(true, "Move stop to breakeven after partial", group="Risk")
+beOffR        = input.float(0.1, "Breakeven lock-in (R)", minval=0, step=0.05, group="Risk")
+
+// --- Visual Toggles ---
+showZigZag    = input.bool(true, "Show Swing Lines", group="Visuals")
+showFibPlots  = input.bool(true, "Show Active Fib Entry Zone", group="Visuals")
+showBgShade   = input.bool(true, "Show Regime / Session Shading", group="Visuals")
+showLabels    = input.bool(true, "Show Long / Short Labels", group="Visuals")
+showLevels    = input.bool(true, "Show Stop / Target Lines", group="Visuals")
+
+// --- Core Indicators ---
+swingLen  = pivotDepth == 0 ? 5 : pivotDepth
+atrVal    = ta.atr(atrLen)
+ema200    = ta.ema(close, emaLen)
+[diPlus, diMinus, adxVal] = ta.dmi(adxLen, adxLen)
+inSession = not na(time(timeframe.period, sessionInput))
+sessionOk = not useSession or inSession
+
+plot(use200Ema ? ema200 : na, "200 EMA", color=color.new(color.gray, 35), linewidth=2)
+
+// --- Swing High & Swing Low Detection (same engine as v1.2) ---
+ph = ta.pivothigh(high, swingLen, swingLen)
+pl = ta.pivotlow(low, swingLen, swingLen)
+
+var float lastPivotPrice = na
+var int   lastPivotBar   = na
+var int   lastPivotDir   = 0
+var float prevSwingHigh  = na
+var float prevSwingLow   = na
+var int   prevSwingHighBar = na
+var int   prevSwingLowBar  = na
+var float olderSwingHigh = na
+var float olderSwingLow  = na
+var int   regime         = 0
+
+isValidSwing(float newP, float oldP) =>
+    if na(oldP) or oldP == 0.0
+        true
+    else if useAtrAuto
+        math.abs(newP - oldP) >= (atrVal * atrMult)
+    else
+        (math.abs(newP - oldP) / oldP * 100.0) >= devPct
+
+bool newSwingHigh = false
+if not na(ph)
+    pBar = bar_index - swingLen
+    if isValidSwing(ph, lastPivotPrice)
+        if showZigZag and not na(lastPivotPrice) and not na(lastPivotBar)
+            line.new(lastPivotBar, lastPivotPrice, pBar, ph, color=lastPivotDir == -1 ? #2962FF : #E53935, width=2)
+        olderSwingHigh   := prevSwingHigh
+        prevSwingHigh    := ph
+        prevSwingHighBar := pBar
+        lastPivotPrice   := ph
+        lastPivotBar     := pBar
+        lastPivotDir     := 1
+        regime           := -1
+        newSwingHigh     := true
+
+bool newSwingLow = false
+if not na(pl)
+    pBar = bar_index - swingLen
+    if isValidSwing(pl, lastPivotPrice)
+        if showZigZag and not na(lastPivotPrice) and not na(lastPivotBar)
+            line.new(lastPivotBar, lastPivotPrice, pBar, pl, color=lastPivotDir == 1 ? #E53935 : #2962FF, width=2)
+        olderSwingLow   := prevSwingLow
+        prevSwingLow    := pl
+        prevSwingLowBar := pBar
+        lastPivotPrice  := pl
+        lastPivotBar    := pBar
+        lastPivotDir    := -1
+        regime          := 1
+        newSwingLow     := true
+
+// --- Setup state: one pullback setup per confirmed swing leg ---
+var int   setupDir  = 0      // 1 = long setup armed, -1 = short setup armed
+var int   setupBar  = na
+var float sStop     = na
+var float sZone1    = na     // shallow fib (0.382) level
+var float sZone2    = na     // deep fib (0.618) level
+var float sExtreme  = na     // swing high (long) / swing low (short) of the leg
+
+// invalidate: swing extreme broken or setup too old
+if setupDir == 1 and (low <= sStop or bar_index - setupBar > setupExpiry)
+    setupDir := 0
+if setupDir == -1 and (high >= sStop or bar_index - setupBar > setupExpiry)
+    setupDir := 0
+// every new confirmed swing starts a new leg
+if newSwingHigh or newSwingLow
+    setupDir := 0
+
+warm     = bar_index >= emaLen and not na(atrVal)
+haveLeg  = not na(prevSwingHigh) and not na(prevSwingLow)
+legRange = haveLeg ? prevSwingHigh - prevSwingLow : na
+adxOk    = adxVal >= adxMin
+
+// Bullish leg: swing high just confirmed after the swing low -> wait for pullback
+if warm and haveLeg and allowLongs and newSwingHigh and prevSwingLowBar < prevSwingHighBar
+    okL = (not use200Ema or close > ema200) and adxOk
+    if useStructure
+        okL := okL and (na(olderSwingHigh) or prevSwingHigh > olderSwingHigh) and (na(olderSwingLow) or prevSwingLow > olderSwingLow)
+    stopL = prevSwingLow - slAtr * atrVal
+    midL  = prevSwingHigh - legRange * 0.5
+    sdL   = (midL - stopL) / atrVal
+    if okL and sdL >= minStopAtr and sdL <= maxStopAtr
+        setupDir := 1
+        setupBar := bar_index
+        sStop    := stopL
+        sZone1   := prevSwingHigh - legRange * fib1
+        sZone2   := prevSwingHigh - legRange * fib2
+        sExtreme := prevSwingHigh
+
+// Bearish leg: swing low just confirmed after the swing high -> wait for pullback
+if warm and haveLeg and allowShorts and newSwingLow and prevSwingHighBar < prevSwingLowBar
+    okS = (not use200Ema or close < ema200) and adxOk
+    if useStructure
+        okS := okS and (na(olderSwingLow) or prevSwingLow < olderSwingLow) and (na(olderSwingHigh) or prevSwingHigh < olderSwingHigh)
+    stopS = prevSwingHigh + slAtr * atrVal
+    midS  = prevSwingLow + legRange * 0.5
+    sdS   = (stopS - midS) / atrVal
+    if okS and sdS >= minStopAtr and sdS <= maxStopAtr
+        setupDir := -1
+        setupBar := bar_index
+        sStop    := stopS
+        sZone1   := prevSwingLow + legRange * fib1
+        sZone2   := prevSwingLow + legRange * fib2
+        sExtreme := prevSwingLow
+
+// --- Entry trigger: wick into the 0.382-0.618 zone + rejection candle, enter next bar open ---
+flat = strategy.position_size == 0
+longSignal  = setupDir == 1 and flat and sessionOk and bar_index > setupBar and low <= sZone1 and close > open and close >= sZone2 and low > sStop and close < sExtreme
+shortSignal = setupDir == -1 and flat and sessionOk and bar_index > setupBar and high >= sZone1 and close < open and close <= sZone2 and high < sStop and close > sExtreme
+
+var int   tradeDir   = 0
+var float tradeStop  = na
+var float tradeTP1   = na
+var float tradeTP2   = na
+var float tradeBE    = na
+var float entryQty   = na
+
+calcQty(float entryPx, float stopPx) =>
+    dist   = math.abs(entryPx - stopPx)
+    riskQ  = dist > 0 ? strategy.equity * riskPct / 100.0 / dist : 0.0
+    math.min(riskQ, strategy.equity * maxLev / entryPx)
+
+if longSignal
+    r = close - sStop
+    tradeDir  := 1
+    tradeStop := sStop
+    tradeTP1  := close + r * partialR
+    tradeTP2  := close + r * rrTarget
+    tradeBE   := close + r * beOffR
+    q = calcQty(close, sStop)
+    entryQty  := q
+    setupDir  := 0
+    strategy.entry("Long", strategy.long, qty=q, comment="Long", alert_message="dbtraders v2 LONG " + syminfo.ticker + " SL " + str.tostring(tradeStop, format.mintick) + " TP1 " + str.tostring(tradeTP1, format.mintick) + " TP2 " + str.tostring(tradeTP2, format.mintick))
+    alert("dbtraders v2 LONG " + syminfo.ticker + " @~" + str.tostring(close, format.mintick) + " SL " + str.tostring(tradeStop, format.mintick) + " TP1 " + str.tostring(tradeTP1, format.mintick) + " TP2 " + str.tostring(tradeTP2, format.mintick), alert.freq_once_per_bar_close)
+
+if shortSignal
+    r = sStop - close
+    tradeDir  := -1
+    tradeStop := sStop
+    tradeTP1  := close - r * partialR
+    tradeTP2  := close - r * rrTarget
+    tradeBE   := close - r * beOffR
+    q = calcQty(close, sStop)
+    entryQty  := q
+    setupDir  := 0
+    strategy.entry("Short", strategy.short, qty=q, comment="Short", alert_message="dbtraders v2 SHORT " + syminfo.ticker + " SL " + str.tostring(tradeStop, format.mintick) + " TP1 " + str.tostring(tradeTP1, format.mintick) + " TP2 " + str.tostring(tradeTP2, format.mintick))
+    alert("dbtraders v2 SHORT " + syminfo.ticker + " @~" + str.tostring(close, format.mintick) + " SL " + str.tostring(tradeStop, format.mintick) + " TP1 " + str.tostring(tradeTP1, format.mintick) + " TP2 " + str.tostring(tradeTP2, format.mintick), alert.freq_once_per_bar_close)
+
+// --- Exit management: hard stop always on; partial at 1R, stop to breakeven, rest at 2R ---
+posAbs  = math.abs(strategy.position_size)
+// record the actual filled size (TV may round qty to the symbol's lot step)
+if posAbs > 0 and strategy.position_size[1] == 0
+    entryQty := posAbs
+tp1Done = partialPct > 0 and partialPct < 100 and posAbs > 0 and not na(entryQty) and posAbs < entryQty * 0.999
+curStop = useBE and tp1Done ? tradeBE : tradeStop
+
+if tradeDir == 1
+    if partialPct > 0 and partialPct < 100 and not tp1Done
+        strategy.exit("L-TP1", "Long", qty_percent=partialPct, stop=curStop, limit=tradeTP1, comment_profit="TP1", comment_loss="SL")
+    strategy.exit("L-TP2", "Long", stop=curStop, limit=tradeTP2, comment_profit="TP2", comment_loss=tp1Done ? "BE" : "SL")
+
+if tradeDir == -1
+    if partialPct > 0 and partialPct < 100 and not tp1Done
+        strategy.exit("S-TP1", "Short", qty_percent=partialPct, stop=curStop, limit=tradeTP1, comment_profit="TP1", comment_loss="SL")
+    strategy.exit("S-TP2", "Short", stop=curStop, limit=tradeTP2, comment_profit="TP2", comment_loss=tp1Done ? "BE" : "SL")
+
+// reset trade state once the position is fully closed (and no new entry was just sent)
+if strategy.position_size == 0 and strategy.position_size[1] != 0 and not longSignal and not shortSignal
+    tradeDir := 0
+
+// --- Plots ---
+plot(showFibPlots and setupDir != 0 ? sZone1 : na, "Entry Zone 0.382", color=color.new(#FFB300, 30), style=plot.style_linebr)
+plot(showFibPlots and setupDir != 0 ? sZone2 : na, "Entry Zone 0.618", color=color.new(#00ACC1, 30), style=plot.style_linebr)
+inPos = strategy.position_size != 0
+plot(showLevels and inPos ? curStop  : na, "Stop",  color=color.new(#E53935, 0), style=plot.style_linebr)
+plot(showLevels and inPos ? tradeTP1 : na, "TP1",   color=color.new(#26A69A, 40), style=plot.style_linebr)
+plot(showLevels and inPos ? tradeTP2 : na, "TP2",   color=color.new(#26A69A, 0),  style=plot.style_linebr)
+
+shadeColor = not showBgShade ? na :
+     useSession and not inSession ? na :
+     regime == 1  ? color.new(#26A69A, 92) :
+     regime == -1 ? color.new(#EF5350, 92) : na
+bgcolor(shadeColor)
+
+plotshape(showLabels and longSignal,  title="Long",  text="Long",  style=shape.labelup,   location=location.belowbar, color=#00897B, textcolor=color.white, size=size.small)
+plotshape(showLabels and shortSignal, title="Short", text="Short", style=shape.labeldown, location=location.abovebar, color=#E53935, textcolor=color.white, size=size.small)

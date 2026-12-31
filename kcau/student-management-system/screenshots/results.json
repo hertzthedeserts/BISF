@@ -1,0 +1,52 @@
+[
+  {
+    "n": 1,
+    "pass": true,
+    "actual": "'Student added with ID 5.'; row shown in table and saved in MySQL"
+  },
+  {
+    "n": 2,
+    "pass": true,
+    "actual": "Warning: 'Please fill in: First Name'"
+  },
+  {
+    "n": 3,
+    "pass": true,
+    "actual": "Warning: 'Please enter a valid email address.'"
+  },
+  {
+    "n": 4,
+    "pass": true,
+    "actual": "Error: 'A student with that email already exists.'; no new row saved"
+  },
+  {
+    "n": 5,
+    "pass": true,
+    "actual": "5 records shown, 5 in database; status bar: '5 student record(s) shown'"
+  },
+  {
+    "n": 6,
+    "pass": true,
+    "actual": "1 matching record(s) shown"
+  },
+  {
+    "n": 7,
+    "pass": true,
+    "actual": "'Course for student ID 5 updated to 'Computer Science'.'; database now shows course = Computer Science"
+  },
+  {
+    "n": 8,
+    "pass": true,
+    "actual": "Warning: 'Select a student from the table first.'"
+  },
+  {
+    "n": 9,
+    "pass": true,
+    "actual": "'Student record deleted.'; row removed from table and MySQL"
+  },
+  {
+    "n": 10,
+    "pass": true,
+    "actual": "Confirmation shown; answered No; record kept"
+  }
+]

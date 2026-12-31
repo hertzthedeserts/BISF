@@ -10,3 +10,7 @@ google-services.json
 .env
 *.jks
 *.keystore
+node_modules/
+.next/
+dist/
+config.ini

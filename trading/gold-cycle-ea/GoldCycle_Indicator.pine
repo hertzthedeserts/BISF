@@ -1,0 +1,493 @@
+//@version=5
+// ============================================================================
+//  Gold Cycle Combo — INDICATOR version
+//  Cyclic Lines + Time Cycles + 4H Trend, for XAUUSD on the 30-minute chart.
+//
+//  Same rules as the strategy version, but it runs as an indicator:
+//   - BUY / SELL arrows and a label with entry, stop, target and lot size
+//   - entry / stop / target lines while a trade is "open", and a result label
+//   - shaded boxes in the FUTURE showing where the next cycle low (buy zone)
+//     and next cycle high (sell zone) are due
+//   - a dashboard that says what it is waiting for right now
+//   - alerts on every entry and exit (can be sent by webhook to a trade bot)
+//  Not financial advice. Test on a demo account first.
+// ============================================================================
+indicator("Gold Cycle Combo — Signals (Cyclic + Time Cycles + 4H Trend)", shorttitle="GoldCycle Sig",
+     overlay=true, max_labels_count=500, max_lines_count=500, max_boxes_count=500)
+
+// ----------------------------- Inputs ---------------------------------------
+grpR = "Risk"
+acctSize   = input.float(2000, "Account size ($)", minval=1, group=grpR)
+riskPct    = input.float(0.5, "Risk per trade (%)", minval=0.1, maxval=10, step=0.1, group=grpR)
+rr         = input.float(2.0, "Reward : Risk (target in R)", minval=0.5, step=0.1, group=grpR)
+maxStopUsd = input.float(0.0, "Skip trades with stop wider than $ (0 = off)", minval=0, group=grpR,
+     tooltip="On a small account (~$1,000) set this to about 20 so one loss stays near 2%.")
+ozPerLot   = input.int(100, "Ounces per 1.00 lot (for lot display)", minval=1, group=grpR)
+maxRiskPct = input.float(1.5, "Skip trade if even the smallest lot (0.01) risks more than this % (0 = off)", minval=0, step=0.1, group=grpR,
+     tooltip="Same as MaxRiskPctHard in the MT5 bot preset. On a $2,000 account 1.5% = $30. Gold stops are often wider than $10, so 0.01 lot can risk more than your normal %.")
+
+grpS = "Strategy settings (as backtested)"
+kBig     = input.float(2.0, "Major swing size (x ATR)", step=0.1, group=grpS)
+kSmall   = input.float(1.0, "Minor swing size (x ATR)", step=0.1, group=grpS)
+nCyc     = input.int(5, "Cyclic Lines: number of cycles", minval=2, group=grpS)
+tolPct   = input.float(15, "Cycle window tolerance (%)", minval=1, group=grpS)
+winHours = input.float(10, "Signal stays active (hours)", minval=1, group=grpS)
+swingLb  = input.int(12, "Stop look-back (candles)", minval=2, group=grpS)
+startH   = input.int(1, "Entries from (UTC hour)", minval=0, maxval=23, group=grpS)
+endH     = input.int(20, "Entries until (UTC hour)", minval=1, maxval=24, group=grpS)
+friHour  = input.int(20, "Close all trades on Friday at (UTC hour)", minval=0, maxval=23, group=grpS)
+friNoEnt = input.int(2, "No new trades this many hours before Friday close", minval=0, maxval=12, group=grpS)
+maxDays  = input.int(5, "Max trade length (days)", minval=1, group=grpS)
+allowL   = input.bool(true, "Allow BUYS", group=grpS)
+allowS   = input.bool(true, "Allow SELLS", group=grpS)
+minCycBars = input.float(9, "Skip choppy markets: cycle shorter than (candles, 0 = off)", minval=0, group=grpS,
+     tooltip="Same filter as the MT5 bot. Short cycles = choppy market, these trades lost more often.")
+slopeBars = input.int(9, "4H trend must still be strengthening: compare EMA50 with this many 4H candles ago (0 = off)", minval=0, maxval=50, group=grpS,
+     tooltip="Same filter as the MT5 bot v1.30. Buys only while the 4H EMA50 is still rising, sells only while it is still falling.")
+
+grpV = "Visuals"
+showHist = input.bool(true, "Show past trades (entry, stop loss, exit)", group=grpV,
+     tooltip="Off = clean chart: only the open trade (if any) and the NEXT buy / sell zones are drawn.")
+showZZ   = input.bool(false, "Draw major swings (zigzag)", group=grpV)
+showWin  = input.bool(false,"Shade cycle windows (past)", group=grpV)
+showNext = input.bool(true, "Show NEXT buy / sell zones (future)", group=grpV)
+showDots = input.bool(false, "Show single-cycle dots", group=grpV)
+showTbl  = input.bool(true, "Show dashboard", group=grpV)
+dashSize = input.string("Normal", "Dashboard text size", options=["Small", "Normal", "Large"], group=grpV)
+tsz      = dashSize == "Small" ? size.small : dashSize == "Large" ? size.large : size.normal
+
+tol     = tolPct / 100.0
+tfSec   = timeframe.in_seconds()
+WIN     = math.max(1, math.round(winHours * 3600 / tfSec))
+maxHold = math.round(maxDays * 86400 / tfSec)
+atrv    = ta.atr(14)
+hi200   = ta.highest(high, 200)
+lo200   = ta.lowest(low, 200)
+
+// ----------------------------- 4H trend (no repaint) ------------------------
+[h4c, h4e50, h4e200, h4e50old] = request.security(syminfo.tickerid, "240",
+     [close[1], ta.ema(close, 50)[1], ta.ema(close, 200)[1], ta.ema(close, 50)[1 + slopeBars]], lookahead=barmerge.lookahead_on)
+trend = h4c > h4e50 and h4e50 > h4e200 ? 1 : h4c < h4e50 and h4e50 < h4e200 ? -1 : 0
+// 4H trend must still be strengthening (same as MT5 bot v1.30)
+slopeUp = slopeBars == 0 or h4e50 > h4e50old
+slopeDn = slopeBars == 0 or h4e50 < h4e50old
+
+// ----------------------------- Zigzag engine --------------------------------
+type Piv
+    int   idx
+    float price
+    int   typ     // +1 = swing high, -1 = swing low
+    int   conf    // bar where the swing was confirmed
+
+type ZZ
+    float k
+    int   d
+    float ext
+    int   ei
+    float lo
+    int   li
+    array<Piv> pivs
+
+method update(ZZ z, float a) =>
+    Piv np = na
+    if not na(a)
+        if na(z.ext)
+            z.ext := high
+            z.ei  := bar_index
+            z.lo  := low
+            z.li  := bar_index
+        else
+            bool done = false
+            if z.d >= 0
+                if high > z.ext
+                    z.ext := high
+                    z.ei  := bar_index
+                if z.d == 0 and low < z.lo
+                    z.lo := low
+                    z.li := bar_index
+                if z.ext - low >= z.k * a and (z.d == 1 or z.ei > z.li)
+                    np := Piv.new(z.ei, z.ext, 1, bar_index)
+                    z.d  := -1
+                    z.lo := low
+                    z.li := bar_index
+                    done := true
+                else if z.d == 0 and high - z.lo >= z.k * a and z.li > z.ei
+                    np := Piv.new(z.li, z.lo, -1, bar_index)
+                    z.d   := 1
+                    z.ext := high
+                    z.ei  := bar_index
+                    done  := true
+            if not done and z.d == -1
+                if low < z.lo
+                    z.lo := low
+                    z.li := bar_index
+                if high - z.lo >= z.k * a
+                    np := Piv.new(z.li, z.lo, -1, bar_index)
+                    z.d   := 1
+                    z.ext := high
+                    z.ei  := bar_index
+    if not na(np)
+        z.pivs.push(np)
+        if z.pivs.size() > 300
+            z.pivs.shift()
+    np
+
+var ZZ bigZ   = ZZ.new(kBig,   0, na, 0, na, 0, array.new<Piv>())
+var ZZ smallZ = ZZ.new(kSmall, 0, na, 0, na, 0, array.new<Piv>())
+
+Piv newBig   = bigZ.update(atrv)
+Piv newSmall = smallZ.update(atrv)
+
+// ----------------------------- Cycle logic ----------------------------------
+cycleInfo(ZZ z, int typ, int nper, int beforeIdx) =>
+    float per  = na
+    float pred = na
+    array<int> ids = array.new<int>()
+    int n = z.pivs.size()
+    if n > 0
+        for j = n - 1 to 0
+            Piv p = z.pivs.get(j)
+            if p.typ == typ and p.idx < beforeIdx
+                ids.unshift(p.idx)
+                if ids.size() >= nper + 1
+                    break
+    if ids.size() >= nper + 1
+        array<float> diffs = array.new<float>()
+        for j = 1 to ids.size() - 1
+            diffs.push(float(ids.get(j) - ids.get(j - 1)))
+        per  := diffs.median()
+        pred := ids.get(ids.size() - 1) + per
+    [per, pred]
+
+cycleSignal(int nper) =>
+    int   sig = 0
+    float cp  = na
+    if not na(newSmall)
+        [per, pred] = cycleInfo(bigZ, newSmall.typ, nper, newSmall.idx)
+        if not na(per) and per > 0
+            if math.abs(newSmall.idx - pred) <= tol * per
+                sig := -newSmall.typ   // swing low -> +1 (buy), swing high -> -1 (sell)
+                cp  := per
+    [sig, cp]
+
+[sigCyc, perCyc] = cycleSignal(nCyc)   // Cyclic Lines
+[sigTime, perTim] = cycleSignal(1)     // Time Cycles
+
+// choppy-market filter: remember the cycle length of the last Cyclic Lines signal
+var float lastCycPer = 0.0
+if sigCyc != 0
+    lastCycPer := perCyc
+choppy = minCycBars > 0 and lastCycPer < minCycBars
+
+var int lastCyc = 0
+var int ageCyc  = 100000
+var int lastTim = 0
+var int ageTim  = 100000
+if sigCyc != 0
+    lastCyc := sigCyc
+    ageCyc  := 0
+else
+    ageCyc += 1
+if sigTime != 0
+    lastTim := sigTime
+    ageTim  := 0
+else
+    ageTim += 1
+recCyc = ageCyc <= WIN ? lastCyc : 0
+recTim = ageTim <= WIN ? lastTim : 0
+fresh  = sigCyc != 0 or sigTime != 0
+
+// ----------------------------- Entry conditions -----------------------------
+hUTC   = hour(time, "UTC")
+friLate = friNoEnt > 0 and dayofweek(time, "UTC") == dayofweek.friday and hUTC >= friHour - friNoEnt
+sessOK = hUTC >= startH and hUTC < endH and not friLate
+
+stopL = ta.lowest(low, swingLb) - 0.3 * atrv
+stopS = ta.highest(high, swingLb) + 0.3 * atrv
+riskL = close - stopL
+riskS = stopS - close
+// real $ risk = stop distance x ounces; ounces = what fits in riskPct, but never below 1 oz (0.01 lot)
+realRisk(float risk) => risk * math.max(1, math.floor(acctSize * riskPct / 100 / risk))
+riskCap = maxRiskPct > 0 ? acctSize * maxRiskPct / 100 : 1e12
+okL = riskL > 0.5 * atrv and riskL < 5 * atrv and (maxStopUsd == 0 or riskL <= maxStopUsd) and realRisk(riskL) <= riskCap
+okS = riskS > 0.5 * atrv and riskS < 5 * atrv and (maxStopUsd == 0 or riskS <= maxStopUsd) and realRisk(riskS) <= riskCap
+
+longSig  = allowL and recCyc == 1  and recTim == 1  and fresh and trend == 1  and sessOK and okL and not choppy and slopeUp
+shortSig = allowS and recCyc == -1 and recTim == -1 and fresh and trend == -1 and sessOK and okS and not choppy and slopeDn
+
+// ----------------------------- Trade tracker --------------------------------
+// The indicator follows its own signals the way the strategy did:
+// one trade at a time, exit at stop, target, Friday close or max length.
+var int   pos      = 0        // +1 = in a BUY, -1 = in a SELL, 0 = flat
+var float entryPx  = na
+var float slLvl    = na
+var float tpLvl    = na
+var int   entryBar = na
+var line  lnE      = na
+var line  lnS      = na
+var line  lnT      = na
+var label lbE      = na
+var label tgE      = na      // price tags at the right end of the three lines
+var label tgS      = na
+var label tgT      = na
+var box   bxR      = na      // red box  = entry to stop loss (risk)
+var box   bxP      = na      // green box = entry to take profit (reward)
+var float qtyOz    = na
+var int   nWin    = 0
+var int   nLoss    = 0
+var float totR     = 0.0
+var float totUsd   = 0.0      // real dollars, using the actual lot size of each trade
+var float peakUsd  = 0.0
+var float maxDDUsd = 0.0
+var int   nSig     = 0
+var int   lastSigT = na
+var string lastSigD = "-"
+
+isFriClose = dayofweek(time, "UTC") == dayofweek.friday and hUTC >= friHour
+bool exitedNow = false
+
+if pos != 0 and bar_index > entryBar
+    float exitPx = na
+    string why = ""
+    if pos == 1
+        if low <= slLvl
+            exitPx := slLvl
+            why := "Stop loss hit"
+        else if high >= tpLvl
+            exitPx := tpLvl
+            why := "Take profit hit"
+    else
+        if high >= slLvl
+            exitPx := slLvl
+            why := "Stop loss hit"
+        else if low <= tpLvl
+            exitPx := tpLvl
+            why := "Take profit hit"
+    if na(exitPx)
+        if isFriClose
+            exitPx := close
+            why := "Closed before weekend"
+        else if bar_index - entryBar >= maxHold
+            exitPx := close
+            why := "Closed (time limit)"
+    if not na(exitPx)
+        float r = pos * (exitPx - entryPx) / math.abs(entryPx - slLvl)
+        totR += r
+        totUsd += pos * (exitPx - entryPx) * qtyOz
+        peakUsd := math.max(peakUsd, totUsd)
+        maxDDUsd := math.max(maxDDUsd, peakUsd - totUsd)
+        if r > 0
+            nWin += 1
+        else
+            nLoss += 1
+        if showHist
+            line.set_x2(lnE, bar_index)
+            line.set_x2(lnS, bar_index)
+            line.set_x2(lnT, bar_index)
+            box.set_right(bxR, bar_index)
+            box.set_right(bxP, bar_index)
+            // shrink the entry label to a compact marker
+            label.set_text(lbE, (pos == 1 ? "▲ BUY  " : "▼ SELL  ") + str.tostring(entryPx, "#.##"))
+            label.set_size(lbE, size.small)
+            // exit marker: what happened, at what price, and the result in dollars
+            float pnl = pos * (exitPx - entryPx) * qtyOz
+            string res = (pnl > 0 ? "✔ " : "✖ ") + why + "\nExit:  " + str.tostring(exitPx, "#.##") +
+                 "\nResult:  " + (pnl >= 0 ? "+$" : "-$") + str.tostring(math.abs(pnl), "#.##")
+            label.new(bar_index, exitPx, res,
+                 style=exitPx > entryPx ? label.style_label_down : label.style_label_up,
+                 color=pnl > 0 ? color.new(color.green, 0) : color.new(color.maroon, 0),
+                 textcolor=color.white, size=size.small)
+        else
+            // clean chart: a finished trade is removed completely
+            line.delete(lnE)
+            line.delete(lnS)
+            line.delete(lnT)
+            label.delete(lbE)
+            box.delete(bxR)
+            box.delete(bxP)
+        alert("GOLD CYCLE EXIT (" + why + ") @ " + str.tostring(exitPx, "#.##") + " | " + str.tostring(r, "#.##") + "R",
+             alert.freq_once_per_bar)
+        label.delete(tgE)
+        label.delete(tgS)
+        label.delete(tgT)
+        pos := 0
+        exitedNow := true
+
+flat      = pos == 0 and not exitedNow
+buyEntry  = longSig  and flat and barstate.isconfirmed
+sellEntry = shortSig and flat and barstate.isconfirmed
+
+if buyEntry or sellEntry
+    float risk = buyEntry ? riskL : riskS
+    float qty  = math.max(1, math.floor(acctSize * riskPct / 100 / risk))   // ounces, minimum 1 oz = 0.01 lot
+    pos      := buyEntry ? 1 : -1
+    entryPx  := close
+    slLvl    := buyEntry ? stopL : stopS
+    tpLvl    := buyEntry ? close + rr * risk : close - rr * risk
+    entryBar := bar_index
+    nSig     += 1
+    lastSigT := time
+    lastSigD := buyEntry ? "BUY" : "SELL"
+    lnE := line.new(bar_index, entryPx, bar_index + 1, entryPx, color=color.new(color.blue, 0), width=1, style=line.style_dashed)
+    lnS := line.new(bar_index, slLvl,   bar_index + 1, slLvl,   color=color.new(color.red, 0),   width=2)
+    lnT := line.new(bar_index, tpLvl,   bar_index + 1, tpLvl,   color=color.new(color.green, 0), width=2)
+    qtyOz := qty
+    bxR := box.new(bar_index, math.max(entryPx, slLvl), bar_index + 1, math.min(entryPx, slLvl),
+         border_color=color.new(color.red, 70), bgcolor=color.new(color.red, 85),
+         text="Stop loss  " + str.tostring(slLvl, "#.##"), text_size=size.small, text_color=color.new(color.red, 0),
+         text_halign=text.align_left, text_valign=buyEntry ? text.align_bottom : text.align_top)
+    bxP := box.new(bar_index, math.max(entryPx, tpLvl), bar_index + 1, math.min(entryPx, tpLvl),
+         border_color=color.new(color.green, 70), bgcolor=color.new(color.green, 88),
+         text="Take profit  " + str.tostring(tpLvl, "#.##"), text_size=size.small, text_color=color.new(color.green, 0),
+         text_halign=text.align_left, text_valign=buyEntry ? text.align_top : text.align_bottom)
+    tgE := label.new(bar_index + 3, entryPx, "Entry  " + str.tostring(entryPx, "#.##"),
+         style=label.style_label_left, color=color.new(color.blue, 0), textcolor=color.white, size=size.small)
+    tgS := label.new(bar_index + 3, slLvl, "Stop loss  " + str.tostring(slLvl, "#.##"),
+         style=label.style_label_left, color=color.new(color.red, 0), textcolor=color.white, size=size.small)
+    tgT := label.new(bar_index + 3, tpLvl, "Take profit  " + str.tostring(tpLvl, "#.##"),
+         style=label.style_label_left, color=color.new(color.green, 0), textcolor=color.white, size=size.small)
+    string side = buyEntry ? "BUY" : "SELL"
+    string txt = (buyEntry ? "▲ BUY NOW" : "▼ SELL NOW") +
+         "\nEntry:  " + str.tostring(close, "#.##") +
+         "\nStop loss:  " + str.tostring(slLvl, "#.##") + "   (lose about $" + str.tostring(risk * qty, "#.##") + ")" +
+         "\nTake profit:  " + str.tostring(tpLvl, "#.##") + "   (win about $" + str.tostring(rr * risk * qty, "#.##") + ")" +
+         "\nLot size:  " + str.tostring(qty / ozPerLot, "#.##")
+    lbE := label.new(bar_index, buyEntry ? low : high, txt,
+         style=buyEntry ? label.style_label_up : label.style_label_down,
+         color=buyEntry ? color.new(color.teal, 0) : color.new(color.red, 0), textcolor=color.white, size=size.normal)
+    alert("GOLD CYCLE " + side + " @ " + str.tostring(close, "#.##") + " | SL " + str.tostring(slLvl, "#.##") +
+         " | TP " + str.tostring(tpLvl, "#.##") + " | Lots " + str.tostring(qty / ozPerLot, "#.##"),
+         alert.freq_once_per_bar_close)
+
+// keep the entry / stop / target lines growing while the trade is open
+if pos != 0 and bar_index > entryBar
+    line.set_x2(lnE, bar_index)
+    line.set_x2(lnS, bar_index)
+    line.set_x2(lnT, bar_index)
+    box.set_right(bxR, bar_index)
+    box.set_right(bxP, bar_index)
+    label.set_x(tgE, bar_index + 3)
+    label.set_x(tgS, bar_index + 3)
+    label.set_x(tgT, bar_index + 3)
+
+// arrows: big = trade taken, small = signal while a trade was already open
+// entries are marked by their label; only the "extra signal while already in a trade" gets a small arrow
+plotshape(showHist and showDots and longSig  and not buyEntry,  "BUY signal (already in a trade)",  shape.triangleup,   location.belowbar, color.new(color.teal, 50), size=size.tiny)
+plotshape(showHist and showDots and shortSig and not sellEntry, "SELL signal (already in a trade)", shape.triangledown, location.abovebar, color.new(color.red, 50),  size=size.tiny)
+
+alertcondition(buyEntry,  "Gold Cycle BUY",  "Gold Cycle BUY on {{ticker}} at {{close}}")
+alertcondition(sellEntry, "Gold Cycle SELL", "Gold Cycle SELL on {{ticker}} at {{close}}")
+alertcondition(exitedNow, "Gold Cycle EXIT", "Gold Cycle trade closed on {{ticker}} at {{close}}")
+
+// ----------------------------- Visuals --------------------------------------
+if showHist and showZZ and not na(newBig) and bigZ.pivs.size() >= 2
+    Piv a = bigZ.pivs.get(bigZ.pivs.size() - 2)
+    line.new(a.idx, a.price, newBig.idx, newBig.price, color=color.new(color.orange, 20), width=1)
+
+[perL, predL] = cycleInfo(bigZ, -1, nCyc, bar_index + 1)
+[perH, predH] = cycleInfo(bigZ, 1, nCyc, bar_index + 1)
+inLowWin  = not na(perL) and math.abs(bar_index - predL) <= tol * perL
+inHighWin = not na(perH) and math.abs(bar_index - predH) <= tol * perH
+
+// plain-language "when is the next zone" text
+hrsL = na(predL) ? na : (predL - bar_index) * tfSec / 3600.0
+hrsH = na(predH) ? na : (predH - bar_index) * tfSec / 3600.0
+zoneTxt(float hrs, bool inWin) =>
+    na(hrs) ? "not enough data yet" : inWin ? "NOW - watch closely" : hrs < 0 ? "passed, waiting for the next one" : hrs < 1 ? "in less than 1 hour" : "in about " + str.tostring(hrs, "#") + " hours"
+bgcolor(showHist and showWin and inLowWin  ? color.new(color.green, 88) : na, title="Cycle LOW window")
+bgcolor(showHist and showWin and inHighWin ? color.new(color.red, 88)   : na, title="Cycle HIGH window")
+bgcolor(showHist and trend == 0 ? color.new(color.gray, 94) : na, title="No 4H trend")
+
+plotshape(showHist and showDots and sigCyc == 1,   "Cyclic low",      shape.circle,  location.belowbar, color.new(color.green, 30),  size=size.tiny)
+plotshape(showHist and showDots and sigCyc == -1,  "Cyclic high",     shape.circle,  location.abovebar, color.new(color.red, 30),    size=size.tiny)
+plotshape(showHist and showDots and sigTime == 1,  "Time-cycle low",  shape.diamond, location.belowbar, color.new(color.lime, 30),   size=size.tiny)
+plotshape(showHist and showDots and sigTime == -1, "Time-cycle high", shape.diamond, location.abovebar, color.new(color.maroon, 30), size=size.tiny)
+
+// ----------------------------- NEXT zones (future) --------------------------
+var box   bxL = na
+var box   bxH = na
+var label lbL = na
+var label lbH = na
+if barstate.islast
+    box.delete(bxL)
+    box.delete(bxH)
+    label.delete(lbL)
+    label.delete(lbH)
+    int maxX = bar_index + 480      // TradingView cannot draw further than ~500 bars ahead
+    if showNext and not na(perL)
+        int l1 = math.min(math.round(predL - tol * perL), maxX)
+        int r1 = math.min(math.round(predL + tol * perL), maxX)
+        if r1 >= bar_index and r1 > l1
+            bxL := box.new(l1, hi200, r1, lo200, border_color=color.new(color.green, 40), bgcolor=color.new(color.green, 85))
+            lbL := label.new(math.round((l1 + r1) / 2.0), lo200,
+                 (trend == 1 ? "BUY ZONE" : "Possible low (no buy unless trend turns up)") + "\n" + zoneTxt(hrsL, inLowWin),
+                 style=label.style_label_up, color=color.new(color.green, 0), textcolor=color.white, size=size.small)
+    if showNext and not na(perH)
+        int l2 = math.min(math.round(predH - tol * perH), maxX)
+        int r2 = math.min(math.round(predH + tol * perH), maxX)
+        if r2 >= bar_index and r2 > l2
+            bxH := box.new(l2, hi200, r2, lo200, border_color=color.new(color.red, 40), bgcolor=color.new(color.red, 85))
+            lbH := label.new(math.round((l2 + r2) / 2.0), hi200,
+                 (trend == -1 ? "SELL ZONE" : "Possible high (no sell unless trend turns down)") + "\n" + zoneTxt(hrsH, inHighWin),
+                 style=label.style_label_down, color=color.new(color.red, 0), textcolor=color.white, size=size.small)
+
+// ----------------------------- Dashboard ------------------------------------
+var table tb = table.new(position.top_right, 2, 10, bgcolor=color.new(#131722, 5),
+     frame_color=color.new(color.gray, 40), frame_width=1, border_color=color.new(color.gray, 80), border_width=1)
+
+row(int r, string k, string v, color c) =>
+    table.cell(tb, 0, r, k, text_color=color.new(color.white, 30), text_halign=text.align_left, text_size=tsz)
+    table.cell(tb, 1, r, v, text_color=c, text_halign=text.align_left, text_size=tsz)
+
+if showTbl and barstate.islast
+    // big headline: what is happening right now
+    string head = pos == 1 ? "▲ BUY TRADE OPEN" : pos == -1 ? "▼ SELL TRADE OPEN" :
+         trend == 1 ? "WAIT - looking for a BUY" : trend == -1 ? "WAIT - looking for a SELL" : "STAY OUT - no clear direction"
+    color headBg = pos == 1 ? color.new(color.teal, 0) : pos == -1 ? color.new(color.red, 0) :
+         trend == 0 ? color.new(color.gray, 20) : color.new(color.orange, 10)
+    // one plain sentence: what to do
+    string todo = pos != 0 ? "Hold the trade. Stop loss and take profit are marked on the chart." :
+         trend == 1 ? "Do nothing until a BUY NOW label appears in the green zone." :
+         trend == -1 ? "Do nothing until a SELL NOW label appears in the red zone." :
+         "No trades until the 4-hour trend is clearly up or down."
+    if tfSec != 1800
+        todo := "Switch the chart to 30 minutes. " + todo
+    table.cell(tb, 0, 0, head, text_color=color.white, bgcolor=headBg, text_size=size.large)
+    table.merge_cells(tb, 0, 0, 1, 0)
+    table.cell(tb, 0, 1, todo, text_color=color.white, text_halign=text.align_left, text_size=tsz)
+    table.merge_cells(tb, 0, 1, 1, 1)
+    row(2, "Market direction", trend == 1 ? (slopeUp ? "UP - buys only" : "UP but fading - no trades yet") :
+         trend == -1 ? (slopeDn ? "DOWN - sells only" : "DOWN but fading - no trades yet") : "Unclear - no trades",
+         trend == 1 ? (slopeUp ? color.lime : color.orange) : trend == -1 ? (slopeDn ? color.red : color.orange) : color.gray)
+    row(3, "Next buy zone",  zoneTxt(hrsL, inLowWin),  color.lime)
+    row(4, "Next sell zone", zoneTxt(hrsH, inHighWin), color.red)
+    row(5, "Entry",       pos == 0 ? "-" : str.tostring(entryPx, "#.##"), color.white)
+    row(6, "Stop loss",   pos == 0 ? "-" : str.tostring(slLvl, "#.##"),   color.red)
+    row(7, "Take profit", pos == 0 ? "-" : str.tostring(tpLvl, "#.##"),   color.lime)
+    row(8, "Risk per trade", "$" + str.tostring(acctSize * riskPct / 100, "#.##") + " (" + str.tostring(riskPct, "#.#") + "%) - up to $" +
+         str.tostring(acctSize * maxRiskPct / 100, "#") + " at 0.01 lot", color.white)
+    row(9, "Last signal", na(lastSigT) ? "none yet" : lastSigD + "  " + str.format_time(lastSigT, "dd MMM HH:mm", "Africa/Nairobi"), color.yellow)
+
+// ----------------------------- Past trades scoreboard -----------------------
+var int firstT = na
+if (buyEntry or sellEntry) and na(firstT)
+    firstT := time
+var table tb2 = table.new(position.bottom_right, 2, 6, bgcolor=color.new(#131722, 5),
+     frame_color=color.new(color.gray, 40), frame_width=1, border_color=color.new(color.gray, 80), border_width=1)
+if showTbl and barstate.islast
+    int   nTr = nWin + nLoss
+    float wr  = nTr > 0 ? 100.0 * nWin / nTr : 0.0
+    table.cell(tb2, 0, 0, "PAST TRADES ON THIS CHART", text_color=color.white, bgcolor=color.new(color.blue, 30), text_size=tsz)
+    table.merge_cells(tb2, 0, 0, 1, 0)
+    table.cell(tb2, 0, 1, "Since", text_color=color.new(color.white, 30), text_halign=text.align_left, text_size=tsz)
+    table.cell(tb2, 1, 1, na(firstT) ? "-" : str.format_time(firstT, "dd MMM yyyy", "Africa/Nairobi"), text_color=color.white, text_halign=text.align_left, text_size=tsz)
+    table.cell(tb2, 0, 2, "Trades", text_color=color.new(color.white, 30), text_halign=text.align_left, text_size=tsz)
+    table.cell(tb2, 1, 2, str.tostring(nTr), text_color=color.white, text_halign=text.align_left, text_size=tsz)
+    table.cell(tb2, 0, 3, "Wins / Losses", text_color=color.new(color.white, 30), text_halign=text.align_left, text_size=tsz)
+    table.cell(tb2, 1, 3, "✔ " + str.tostring(nWin) + "   ✖ " + str.tostring(nLoss) + "   (" + str.tostring(wr, "#.#") + "% win)", text_color=color.white, text_halign=text.align_left, text_size=tsz)
+    table.cell(tb2, 0, 4, "Total result", text_color=color.new(color.white, 30), text_halign=text.align_left, text_size=tsz)
+    table.cell(tb2, 1, 4, (totR >= 0 ? "+" : "") + str.tostring(totR, "#.#") + " R   =  " + (totUsd >= 0 ? "+$" : "-$") + str.tostring(math.abs(totUsd), "#") + " real (with actual lot sizes)",
+         text_color=totUsd >= 0 ? color.lime : color.red, text_halign=text.align_left, text_size=tsz)
+    table.cell(tb2, 0, 5, "Worst drawdown", text_color=color.new(color.white, 30), text_halign=text.align_left, text_size=tsz)
+    table.cell(tb2, 1, 5, "-$" + str.tostring(maxDDUsd, "#") + "  (" + str.tostring(100 * maxDDUsd / acctSize, "#.#") + "% of account)",
+         text_color=color.orange, text_halign=text.align_left, text_size=tsz)

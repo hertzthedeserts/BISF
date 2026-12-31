@@ -1,0 +1,9 @@
+Organization Name:,Demo Business Ltd
+Statement period:,01/11/2026 - 08/11/2026
+Receipt No.,Completion Time,Initiation Time,Details,Transaction Status,Paid In,Withdrawn,Balance,Balance Confirmed,Reason Type,Other Party Info,Linked Transaction ID,A/C No.
+SKB8DEMO01,2026-11-08 09:15:02,2026-11-08 09:15:01,Pay Bill from 254722***901 - PETER OTIENO,Completed,"9,600.00",,"9,600.00",true,Pay Bill Online,254722***901 - PETER OTIENO,,INV-000001
+SKB8DEMO02,2026-11-08 11:40:33,2026-11-08 11:40:32,Pay Bill from 254712***678 - GRACE WANJIKU,Completed,"1,500.00",,"11,100.00",true,Pay Bill Online,254712***678 - GRACE WANJIKU,,grace
+SKB8DEMO03,2026-11-08 12:05:10,2026-11-08 12:05:09,Business Charge,Completed,,33.00,"11,067.00",true,Pay Bill Charge,,,
+SKB8DEMO04,2026-11-08 16:20:45,2026-11-08 16:20:44,Funds received from 254700***111 - DEMO OWNER,Completed,"5,000.00",,"16,067.00",true,Funds Transfer,254700***111 - DEMO OWNER,,
+SKB8DEMO05,2026-11-08 17:02:00,2026-11-08 17:01:59,Pay Bill from 254733***222 - SAM KIPTOO,Failed,800.00,,"16,067.00",true,Pay Bill Online,254733***222 - SAM KIPTOO,,INV-000002
+Total,,,,,"16,100.00",33.00,,,,,,

@@ -1,0 +1,321 @@
+//@version=6
+// =============================================================================
+// BTC DISPLACEMENT MODEL - INDICATOR (paper trading only, places no orders)
+// Use on: BITSTAMP:BTCUSD, 4-hour chart, normal candles.
+//
+// HOW IT WORKS
+//   1. A 4-hour candle closes with an unusually big body  -> raw signal
+//   2. BUY only above the EMA 50, SELL only below it      -> trade signal
+//   3. Enter at the next candle's open, stop 1.5 x ATR away, never moved
+//   4. Exit at the stop, or at the close of the 12th candle (48 hours)
+//
+// WHY SIGNALS DO NOT REPAINT
+//   Signals are only created when "barstate.isconfirmed" is true, which means
+//   the candle has closed and can no longer change.
+// =============================================================================
+indicator("BTC Displacement Model (paper trading)", shorttitle = "BTC Displacement", overlay = true, max_lines_count = 500, max_boxes_count = 500, max_labels_count = 500)
+
+// -----------------------------------------------------------------------------
+// 1. INPUTS
+// -----------------------------------------------------------------------------
+string G1 = "Signal rules"
+int    atrLen        = input.int(14, "ATR length", minval = 1, group = G1)
+int    emaLen        = input.int(50, "EMA length", minval = 1, group = G1)
+float  bodyAtrMult   = input.float(1.5, "Body must be bigger than this many ATRs", minval = 0, step = 0.1, group = G1)
+float  bodyRangeMult = input.float(0.65, "Body must be bigger than this share of the range", minval = 0, maxval = 1, step = 0.05, group = G1)
+int    waitBars      = input.int(12, "Same direction allowed again on candle number", minval = 1, group = G1, tooltip = "12 means the 12th candle after a counted signal is allowed. The 11 candles before it are not.")
+int    warmupBars    = input.int(220, "Candles to skip at the start of history", minval = 0, group = G1)
+
+string G2 = "Trade rules"
+float  stopAtrMult = input.float(1.5, "Stop distance in ATRs", minval = 0.1, step = 0.1, group = G2)
+int    holdBars    = input.int(12, "Exit at the close of candle number", minval = 1, maxval = 400, group = G2, tooltip = "The entry candle is number 1. 12 candles of 4 hours = 48 hours.")
+float  costPct     = input.float(0.05, "Cost per side (%)", minval = 0, step = 0.01, group = G2)
+
+string G3 = "Position size helper"
+float  accountSize = input.float(1000, "Account size (USD)", minval = 0, group = G3)
+float  riskPct     = input.float(0.5, "Risk per trade (%)", minval = 0, step = 0.1, group = G3)
+
+string G4 = "Display"
+int    keepTrades  = input.int(50, "Trades to keep drawn on the chart", minval = 1, maxval = 150, group = G4, tooltip = "Older drawings are deleted. The summary table still counts every trade.")
+bool   showSkipped = input.bool(false, "Show signals that were counted but not traded", group = G4)
+string timeZone    = input.string("Africa/Nairobi", "Time zone for text", group = G4)
+
+// -----------------------------------------------------------------------------
+// 2. IS THIS THE RIGHT CHART?
+// -----------------------------------------------------------------------------
+bool isFourHour = timeframe.in_seconds() == 4 * 60 * 60
+bool chartOk    = isFourHour and chart.is_standard
+
+// -----------------------------------------------------------------------------
+// 3. BASIC NUMBERS FOR EACH CANDLE
+// -----------------------------------------------------------------------------
+float atr         = ta.atr(atrLen)          // Wilder smoothing, includes this candle
+float emaLine     = ta.ema(close, emaLen)
+float body        = math.abs(close - open)
+float candleRange = high - low
+bool  bigBody     = body > bodyAtrMult * atr and body > bodyRangeMult * candleRange
+
+// -----------------------------------------------------------------------------
+// 4. MEMORY ("var" keeps a value from one candle to the next)
+// -----------------------------------------------------------------------------
+// Last counted raw signal in each direction
+var int lastBuyBar  = na
+var int lastSellBar = na
+
+// A signal waiting for the next candle's open: 1 = BUY, -1 = SELL, 0 = none
+var int   pendingSide = 0
+var float pendingDist = na
+
+// The open trade: 1 = BUY, -1 = SELL, 0 = none
+var int   tradeSide  = 0
+var int   entryBar   = na
+var int   exitDue    = na      // time of the 48-hour exit
+var float entryPrice = na
+var float stopPrice  = na
+var float riskDist   = na      // entry to stop = 1R
+
+// Results of all closed trades
+var int   tradeCount    = 0
+var int   winCount      = 0
+var float totalR        = 0.0
+var float winR          = 0.0
+var float lossR         = 0.0
+var float peakR         = 0.0
+var float worstDrawdown = 0.0
+var int   losingStreak  = 0
+var int   longestStreak = 0
+var float lastR         = na
+
+// Drawings
+var line  entryLine  = na
+var line  stopLine   = na
+var box   riskBox    = na
+var label exitMarker = na
+var array<line>  allLines   = array.new<line>()
+var array<box>   allBoxes   = array.new<box>()
+var array<label> allMarkers = array.new<label>()
+var array<label> allResults = array.new<label>()
+
+// -----------------------------------------------------------------------------
+// 5. SMALL HELPER FUNCTIONS
+// -----------------------------------------------------------------------------
+priceText(float p) => str.tostring(p, format.mintick)
+rText(float r)     => (r > 0 ? "+" : "") + str.tostring(r, "0.00") + "R"
+timeText(int t)    => str.format_time(t, "dd MMM yyyy HH:mm", timeZone)
+sideText(int s)    => s == 1 ? "BUY" : "SELL"
+
+// -----------------------------------------------------------------------------
+// 6. OPEN THE TRADE (first thing on the candle after a signal)
+// -----------------------------------------------------------------------------
+if pendingSide != 0
+    tradeSide   := pendingSide
+    entryBar    := bar_index
+    entryPrice  := open
+    riskDist    := pendingDist
+    stopPrice   := entryPrice - tradeSide * riskDist
+    exitDue     := time + holdBars * timeframe.in_seconds() * 1000
+    pendingSide := 0
+
+    // Draw it. The entry candle is number 1, so the last one is entryBar + 11.
+    int lastTradeBar = entryBar + holdBars - 1
+    entryLine  := line.new(entryBar, entryPrice, lastTradeBar, entryPrice, color = color.blue, width = 2)
+    stopLine   := line.new(entryBar, stopPrice, lastTradeBar, stopPrice, color = color.red, width = 2)
+    riskBox    := box.new(entryBar, math.max(entryPrice, stopPrice), lastTradeBar, math.min(entryPrice, stopPrice), border_color = color.new(color.red, 100), bgcolor = color.new(color.red, 85))
+    exitMarker := label.new(lastTradeBar, entryPrice, "Time exit\n" + timeText(exitDue), style = label.style_label_left, color = color.new(color.gray, 20), textcolor = color.white, size = size.small)
+    allLines.push(entryLine)
+    allLines.push(stopLine)
+    allBoxes.push(riskBox)
+    allMarkers.push(exitMarker)
+
+// -----------------------------------------------------------------------------
+// 7. SHOULD THE OPEN TRADE END ON THIS CANDLE?
+// -----------------------------------------------------------------------------
+float  exitPrice = na
+bool   stopHit   = false
+bool   timeExit  = false
+
+if tradeSide != 0
+    bool openedBeyond = tradeSide == 1 ? open <= stopPrice : open >= stopPrice
+    bool touchedStop  = tradeSide == 1 ? low <= stopPrice : high >= stopPrice
+    if openedBeyond
+        exitPrice := open              // gap through the stop: the open is the real price
+        stopHit   := true
+    else if touchedStop
+        exitPrice := stopPrice
+        stopHit   := true
+    else if bar_index - entryBar + 1 >= holdBars and barstate.isconfirmed
+        exitPrice := close             // close of the 12th candle
+        timeExit  := true
+
+// -----------------------------------------------------------------------------
+// 8. CLOSE THE TRADE AND RECORD THE RESULT
+// -----------------------------------------------------------------------------
+if stopHit or timeExit
+    // Result in R, after the cost of buying and selling
+    float grossR = tradeSide * (exitPrice - entryPrice) / riskDist
+    float costR  = costPct / 100 * (entryPrice + exitPrice) / riskDist
+    lastR := grossR - costR
+
+    // Running totals (losing trades are always included)
+    tradeCount += 1
+    totalR     += lastR
+    if lastR > 0
+        winCount     += 1
+        winR         += lastR
+        losingStreak := 0
+    else
+        lossR        -= lastR
+        losingStreak += 1
+    longestStreak := math.max(longestStreak, losingStreak)
+    peakR         := math.max(peakR, totalR)
+    worstDrawdown := math.max(worstDrawdown, peakR - totalR)
+
+    // Shorten the drawings to the real exit candle and add the result label
+    entryLine.set_x2(bar_index)
+    stopLine.set_x2(bar_index)
+    riskBox.set_right(bar_index)
+    if stopHit
+        exitMarker.delete()            // the 48-hour exit never happened
+    label resultLabel = label.new(bar_index, high, rText(lastR), yloc = yloc.abovebar, style = label.style_label_down, color = lastR > 0 ? color.green : color.red, textcolor = color.white, size = size.normal)
+    allResults.push(resultLabel)
+
+// Alert messages for the two kinds of exit
+string exitDetails = sideText(tradeSide) + " " + syminfo.ticker + " | entry " + priceText(entryPrice) + " | stop " + priceText(stopPrice)
+if stopHit
+    // Can fire during the candle, because a touched stop cannot be un-touched
+    alert("STOP HIT: " + exitDetails + " | exit price " + priceText(exitPrice) + " | result " + rText(lastR) + " | the time exit was due " + timeText(exitDue) + " " + timeZone, alert.freq_once_per_bar)
+if timeExit
+    alert("TIME EXIT: " + exitDetails + " | exit price " + priceText(exitPrice) + " | result " + rText(lastR) + " | exit time " + timeText(exitDue) + " " + timeZone, alert.freq_once_per_bar_close)
+
+if stopHit or timeExit
+    tradeSide := 0
+
+// -----------------------------------------------------------------------------
+// 9. LOOK FOR A NEW SIGNAL (closed candles only)
+// -----------------------------------------------------------------------------
+bool newBuy      = false
+bool newSell     = false
+bool skippedBuy  = false
+bool skippedSell = false
+
+if barstate.isconfirmed and chartOk and bar_index >= warmupBars and bigBody
+    int side       = close > open ? 1 : -1
+    int lastSignal = side == 1 ? lastBuyBar : lastSellBar
+
+    // None of the previous 11 candles may hold a counted signal in this direction
+    if na(lastSignal) or bar_index - lastSignal >= waitBars
+        // Counted: restart this direction's wait, even if it is rejected below
+        if side == 1
+            lastBuyBar := bar_index
+        else
+            lastSellBar := bar_index
+
+        bool trendOk = side == 1 ? close > emaLine : close < emaLine
+        if trendOk and tradeSide == 0
+            pendingSide := side
+            pendingDist := stopAtrMult * atr
+            newBuy      := side == 1
+            newSell     := side == -1
+        else
+            skippedBuy  := side == 1
+            skippedSell := side == -1
+
+// The entry price is not known yet, so the message estimates it from the close
+if newBuy or newSell
+    float stopEstimate = close - pendingSide * pendingDist
+    int   exitTime     = time_close + holdBars * timeframe.in_seconds() * 1000
+    alert("NEW " + sideText(pendingSide) + ": " + syminfo.ticker + " | enter at next open (last price " + priceText(close) + ") | stop " + priceText(pendingDist) + (newBuy ? " below" : " above") + " your entry, about " + priceText(stopEstimate) + " | exit time " + timeText(exitTime) + " " + timeZone, alert.freq_once_per_bar_close)
+
+// -----------------------------------------------------------------------------
+// 10. PLOTS AND SIGNAL LABELS
+// -----------------------------------------------------------------------------
+plot(emaLine, "EMA", color = color.orange, linewidth = 2)
+plotshape(newBuy, "BUY signal", style = shape.labelup, location = location.belowbar, color = color.green, text = "BUY", textcolor = color.white, size = size.small)
+plotshape(newSell, "SELL signal", style = shape.labeldown, location = location.abovebar, color = color.red, text = "SELL", textcolor = color.white, size = size.small)
+plotshape(showSkipped and skippedBuy, "BUY counted, not traded", style = shape.circle, location = location.belowbar, color = color.gray, size = size.tiny)
+plotshape(showSkipped and skippedSell, "SELL counted, not traded", style = shape.circle, location = location.abovebar, color = color.gray, size = size.tiny)
+
+// -----------------------------------------------------------------------------
+// 11. DELETE OLD DRAWINGS (TradingView allows 500 of each kind)
+// -----------------------------------------------------------------------------
+while allLines.size() > keepTrades * 2         // two lines per trade
+    line.delete(allLines.shift())
+while allBoxes.size() > keepTrades
+    box.delete(allBoxes.shift())
+while allMarkers.size() > keepTrades
+    label.delete(allMarkers.shift())
+while allResults.size() > keepTrades
+    label.delete(allResults.shift())
+
+// -----------------------------------------------------------------------------
+// 12. TABLES (only drawn on the newest candle)
+// -----------------------------------------------------------------------------
+var table statusTable  = table.new(position.top_right, 2, 11, bgcolor = color.new(color.black, 15), border_width = 1, border_color = color.new(color.gray, 60))
+var table summaryTable = table.new(position.bottom_right, 2, 8, bgcolor = color.new(color.black, 15), border_width = 1, border_color = color.new(color.gray, 60))
+var table warningTable = table.new(position.middle_center, 1, 1)
+
+addRow(table t, int row, string name, string value, color valueColor) =>
+    t.cell(0, row, name, text_color = color.silver, text_halign = text.align_left, text_size = size.small)
+    t.cell(1, row, value, text_color = valueColor, text_halign = text.align_right, text_size = size.small)
+
+if barstate.islast
+    if not chartOk
+        string problem = not isFourHour ? "WRONG TIMEFRAME\nSwitch this chart to 4 hours (4h)." : "WRONG CANDLE TYPE\nUse normal candles, not Heikin Ashi, Renko or similar."
+        warningTable.cell(0, 0, problem + "\nSignals are switched off.", text_color = color.white, bgcolor = color.red, text_size = size.large)
+
+    // --- Status table. ATR and body size are live and settle when the candle closes ---
+    bool  inTrade    = tradeSide != 0
+    float bodyNeeded = math.max(bodyAtrMult * atr, bodyRangeMult * candleRange)
+    float sizeDist   = inTrade ? riskDist : pendingSide != 0 ? pendingDist : stopAtrMult * atr
+    float sizeBtc    = math.floor(accountSize * riskPct / 100 / sizeDist * 100000) / 100000
+    float openR      = inTrade ? (tradeSide * (close - entryPrice) - costPct / 100 * (entryPrice + close)) / riskDist : na
+    float hoursLeft  = inTrade ? math.max(0, (exitDue - timenow) / 3600000.0) : na
+    string tradeText = inTrade ? sideText(tradeSide) : pendingSide != 0 ? sideText(pendingSide) + " at next open" : "None"
+
+    addRow(statusTable, 0, "Trend side", close > emaLine ? "BUY side (above EMA)" : "SELL side (below EMA)", close > emaLine ? color.lime : color.red)
+    addRow(statusTable, 1, "ATR", priceText(atr), color.white)
+    addRow(statusTable, 2, "Body needed now", priceText(bodyNeeded), color.white)
+    addRow(statusTable, 3, "Body so far", priceText(body), bigBody ? color.yellow : color.white)
+    addRow(statusTable, 4, "Open trade", tradeText, color.white)
+    addRow(statusTable, 5, "Entry", inTrade ? priceText(entryPrice) : "-", color.white)
+    addRow(statusTable, 6, "Stop", inTrade ? priceText(stopPrice) : "-", color.white)
+    addRow(statusTable, 7, "Time exit", inTrade ? timeText(exitDue) : "-", color.white)
+    addRow(statusTable, 8, "Hours left", inTrade ? str.tostring(hoursLeft, "0.0") : "-", color.white)
+    addRow(statusTable, 9, inTrade ? "Result now" : "Last result", inTrade ? rText(openR) : na(lastR) ? "-" : rText(lastR), (inTrade ? openR : lastR) > 0 ? color.lime : color.red)
+    addRow(statusTable, 10, "Size for " + str.tostring(riskPct) + "% risk", str.tostring(sizeBtc, "0.00000") + " BTC", color.aqua)
+
+    // --- Summary of every closed trade in the loaded history ---
+    bool hasTrades = tradeCount > 0
+    addRow(summaryTable, 0, "LOADED HISTORY", "after costs", color.silver)
+    addRow(summaryTable, 1, "Trades", str.tostring(tradeCount), color.white)
+    addRow(summaryTable, 2, "Win rate", hasTrades ? str.tostring(100.0 * winCount / tradeCount, "0.0") + "%" : "-", color.white)
+    addRow(summaryTable, 3, "Average result", hasTrades ? rText(totalR / tradeCount) : "-", color.white)
+    addRow(summaryTable, 4, "Profit factor", lossR > 0 ? str.tostring(winR / lossR, "0.00") : "-", color.white)
+    addRow(summaryTable, 5, "Worst drawdown", hasTrades ? str.tostring(worstDrawdown, "0.0") + "R" : "-", color.white)
+    addRow(summaryTable, 6, "Longest losing streak", str.tostring(longestStreak), color.white)
+    addRow(summaryTable, 7, "Paper trading only", "past may not repeat", color.silver)
+
+// -----------------------------------------------------------------------------
+// 13. NEXT SETUP LEVELS (conditions for the candle in progress, NOT trades)
+// -----------------------------------------------------------------------------
+// A big candle also raises the ATR, so this solves for the smallest body that can pass.
+float needBody = bodyAtrMult * (atrLen - 1) / atrLen * atr[1] / (1 - bodyAtrMult / atrLen)
+float buyLevel = math.max(open + needBody, emaLine[1])
+float sellLevel = math.min(open - needBody, emaLine[1])
+bool buyWait = not na(lastBuyBar) and bar_index - lastBuyBar < waitBars
+bool sellWait = not na(lastSellBar) and bar_index - lastSellBar < waitBars
+string stopHint = "\nStop about " + str.tostring(needBody * stopAtrMult / bodyAtrMult, "#,###") + " from the next open"
+string buyHint = tradeSide != 0 ? "No new BUY: a trade is open" : buyWait ? "No new BUY: 12-candle wait" : "BUY only if 4h closes above " + str.tostring(buyLevel, "#,###") + stopHint
+string sellHint = tradeSide != 0 ? "No new SELL: a trade is open" : sellWait ? "No new SELL: 12-candle wait" : "SELL only if 4h closes below " + str.tostring(sellLevel, "#,###") + stopHint
+var line buyLine = line.new(na, na, na, na, color = color.green, width = 2, style = line.style_dashed)
+var line sellLine = line.new(na, na, na, na, color = color.red, width = 2, style = line.style_dashed)
+var label buyLabel = label.new(na, na, "", style = label.style_label_left, color = color.green, textcolor = color.white)
+var label sellLabel = label.new(na, na, "", style = label.style_label_left, color = color.red, textcolor = color.white)
+buyLine.set_xy1(bar_index, buyLevel)
+buyLine.set_xy2(bar_index + 6, buyLevel)
+sellLine.set_xy1(bar_index, sellLevel)
+sellLine.set_xy2(bar_index + 6, sellLevel)
+buyLabel.set_xy(bar_index + 6, buyLevel)
+sellLabel.set_xy(bar_index + 6, sellLevel)
+buyLabel.set_text(chartOk ? buyHint : "Use the 4h chart")
+sellLabel.set_text(chartOk ? sellHint : "Use the 4h chart")

@@ -1,0 +1,21 @@
+{
+  "name": "kenyan-polymarket-contracts",
+  "version": "1.0.0",
+  "description": "Smart contracts for Kenyan Prediction Market with M-Pesa integration",
+  "scripts": {
+    "compile": "hardhat compile",
+    "deploy": "hardhat run scripts/deploy.js --network mumbai",
+    "deploy:celo": "hardhat run scripts/deploy.js --network alfajores",
+    "test": "hardhat test",
+    "coverage": "hardhat coverage",
+    "verify": "hardhat verify"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-toolbox": "^2.0.0",
+    "hardhat": "^2.12.4"
+  },
+  "dependencies": {
+    "@openzeppelin/contracts": "^4.8.0",
+    "dotenv": "^16.0.3"
+  }
+}

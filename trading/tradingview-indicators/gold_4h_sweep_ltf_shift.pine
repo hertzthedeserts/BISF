@@ -1,0 +1,488 @@
+//@version=6
+// =====================================================================================================
+//  Gold 4H Sweep + LTF Shift  (strategy, backtest/charting only — no broker connection)
+//  Built for OANDA:XAUUSD on the 5m or 15m chart. All session times default to Africa/Nairobi.
+//
+//  PLAIN-ENGLISH LOGIC
+//  1) 4H BIAS ("manipulation candle", Idea A)
+//     - SELL bias: a closed 4H candle traded ABOVE the previous 4H high, then closed bearish
+//       (close < open) and back BELOW that previous high.
+//     - BUY bias: mirror — traded BELOW the previous 4H low, closed bullish and back ABOVE it.
+//     - The sweep must be in London or New York. Choice made here: a 4H candle counts if any hour
+//       it covers (open, +1h, +2h, +3h) is inside an enabled session ("overlaps", default), or,
+//       optionally, only if the candle OPENS inside a session.
+//     - 4H data is read non-repainting: request.security with [1]/[2] offsets + lookahead_on,
+//       i.e. only fully CLOSED 4H candles are used.
+//     - The bias lives N hours (default 8) and is cancelled early if price trades beyond the sweep
+//       wick (above the 4H high for a sell bias, below the 4H low for a buy bias).
+//  2) LOWER-TIMEFRAME TRIGGER (Idea B), only while the bias is active, in the bias direction:
+//     - CHoCH/BOS: a candle CLOSES beyond the most recent opposite swing point (pivot swings,
+//       default 3 bars each side). First break against the prior structure = CHoCH, otherwise BOS.
+//     - Inverse FVG: a candle CLOSES through a recent opposing fair value gap.
+//  3) ENTRY: default = limit order at a confluence of the shift leg, cancelled if not filled
+//     within 12 bars. Confluence options: the FVG created by the shift leg (proximal edge),
+//     the 79% retracement, equilibrium 50%, or the last opposing candle (order block).
+//     "Market on trigger" is available instead.
+//  4) STOP: beyond the 4H sweep wick + buffer (default 0.5), or optionally beyond the LTF shift-leg
+//     extreme + buffer.
+//  5) TARGET: the nearest opposing key level (previous-day high/low, last Asia session high/low,
+//     last closed 4H high/low) in the trade direction, used only if it gives >= min R:R (1.5);
+//     otherwise a fixed R:R target (2R). Optional partial at 1R with stop moved to breakeven.
+//  6) RISK: one trade at a time, max 2 trades per day (Nairobi day), no pyramiding.
+//  Not financial advice. Educational backtesting tool.
+// =====================================================================================================
+strategy("Gold 4H Sweep + LTF Shift", shorttitle = "4H Sweep LTF", overlay = true,
+     initial_capital = 10000, default_qty_type = strategy.percent_of_equity, default_qty_value = 10,
+     pyramiding = 0, commission_type = strategy.commission.cash_per_contract, commission_value = 0.0,
+     slippage = 0, max_bars_back = 500, max_lines_count = 50, max_boxes_count = 100,
+     max_labels_count = 300, process_orders_on_close = false)
+
+// ───────────────────────────── Inputs ─────────────────────────────
+const string G_SES  = "1 · Sessions"
+const string G_BIAS = "2 · 4H manipulation bias"
+const string G_TRIG = "3 · Lower-timeframe trigger"
+const string G_ENT  = "4 · Entry"
+const string G_SL   = "5 · Stop loss"
+const string G_TP   = "6 · Take profit"
+const string G_RISK = "7 · Position size & limits"
+const string G_VIS  = "8 · Visuals"
+
+const string RULE_OVERLAP = "4H candle overlaps session"
+const string RULE_OPEN    = "4H candle opens in session"
+const string ENT_LIMIT    = "Limit at confluence"
+const string ENT_MARKET   = "Market on trigger"
+const string CF_FVG       = "FVG of shift leg"
+const string CF_FIB       = "Fib retracement"
+const string CF_EQ        = "Equilibrium 50%"
+const string CF_OB        = "Order block"
+const string SL_4H        = "4H sweep extreme"
+const string SL_LTF       = "LTF swing (shift leg)"
+const string Q_PCT        = "% of equity"
+const string Q_FIX        = "Fixed contracts"
+const string Q_RISK       = "Risk % of equity"
+
+string tzIn     = input.string("Africa/Nairobi", "Timezone", tooltip = "IANA name (e.g. Africa/Nairobi) or UTC+3. Used for sessions, the trading day and the table.", group = G_SES)
+bool   useLon   = input.bool(true, "London", inline = "lon", group = G_SES)
+string lonSes   = input.session("1000-1800", "", inline = "lon", group = G_SES)
+bool   useNy    = input.bool(true, "New York", inline = "ny", group = G_SES)
+string nySes    = input.session("1500-2300", "", inline = "ny", group = G_SES)
+string sessRule = input.string(RULE_OVERLAP, "Sweep counts as London/NY when", options = [RULE_OVERLAP, RULE_OPEN], group = G_SES)
+string asiaSes  = input.session("0300-1100", "Asia session (key level)", group = G_SES)
+
+int    biasHours = input.int(8, "Bias valid for (hours)", minval = 1, maxval = 72, group = G_BIAS)
+
+bool   useStruct = input.bool(true, "CHoCH / BOS trigger", group = G_TRIG)
+int    pivLen    = input.int(3, "Swing pivot length (bars each side)", minval = 1, maxval = 20, group = G_TRIG)
+bool   useIfvg   = input.bool(true, "Inverse FVG trigger", group = G_TRIG)
+int    fvgAge    = input.int(30, "Opposing FVG max age (bars)", minval = 3, maxval = 300, group = G_TRIG)
+float  minFvg    = input.float(0.0, "Min FVG size (price)", minval = 0.0, step = 0.1, group = G_TRIG)
+int    legMax    = input.int(100, "Max shift-leg lookback (bars)", minval = 5, maxval = 400, group = G_TRIG)
+
+string entryType = input.string(ENT_LIMIT, "Entry type", options = [ENT_LIMIT, ENT_MARKET], group = G_ENT)
+string conflType = input.string(CF_FVG, "Confluence for the limit", options = [CF_FVG, CF_FIB, CF_EQ, CF_OB], tooltip = "If no FVG was created by the shift leg, the Fib level is used instead.", group = G_ENT)
+float  fibLvl    = input.float(0.79, "Fib retracement level", minval = 0.1, maxval = 0.99, step = 0.01, group = G_ENT)
+int    limitBars = input.int(12, "Cancel unfilled limit after (bars)", minval = 1, maxval = 200, group = G_ENT)
+
+string stopMode  = input.string(SL_4H, "Stop basis", options = [SL_4H, SL_LTF], group = G_SL)
+float  stopBuf   = input.float(0.5, "Stop buffer (price)", minval = 0.0, step = 0.1, group = G_SL)
+
+float  minRR      = input.float(1.5, "Min R:R to use a key level", minval = 0.1, step = 0.1, group = G_TP)
+float  fixRR      = input.float(2.0, "Fixed R:R fallback", minval = 0.1, step = 0.1, group = G_TP)
+bool   usePartial = input.bool(false, "Partial at 1R + stop to breakeven", group = G_TP)
+float  partialPct = input.float(50.0, "Partial size (%)", minval = 1.0, maxval = 99.0, group = G_TP)
+
+string qtyMode   = input.string(Q_PCT, "Position sizing", options = [Q_PCT, Q_FIX, Q_RISK], tooltip = "Commission and slippage: set them in Settings > Properties (Pine does not allow inputs inside strategy()).", group = G_RISK)
+float  eqPct     = input.float(10.0, "% of equity", minval = 0.1, maxval = 100.0, group = G_RISK)
+float  fixQty    = input.float(1.0, "Fixed contracts / units", minval = 0.01, group = G_RISK)
+float  riskPct   = input.float(1.0, "Risk % of equity per trade", minval = 0.05, maxval = 20.0, step = 0.05, group = G_RISK)
+int    maxPerDay = input.int(2, "Max trades per day", minval = 1, maxval = 20, group = G_RISK)
+
+bool   showLevels = input.bool(true, "Show PDH/PDL and Asia H/L", group = G_VIS)
+bool   showBias   = input.bool(true, "Shade active bias", group = G_VIS)
+bool   showLabels = input.bool(true, "Show sweep / trigger / entry labels", group = G_VIS)
+bool   showZone   = input.bool(true, "Show entry zone box", group = G_VIS)
+bool   showTable  = input.bool(true, "Show info table", group = G_VIS)
+
+// ───────────────────────────── Helpers ─────────────────────────────
+f_sessBounds(string sess) =>
+    int s = int(nz(str.tonumber(str.substring(sess, 0, 2)))) * 60 + int(nz(str.tonumber(str.substring(sess, 2, 4))))
+    int e = int(nz(str.tonumber(str.substring(sess, 5, 7)))) * 60 + int(nz(str.tonumber(str.substring(sess, 7, 9))))
+    [s, e]
+
+f_inSess(int t, string sess, string tz) =>
+    [s, e] = f_sessBounds(sess)
+    int m = hour(t, tz) * 60 + minute(t, tz)
+    bool r = s <= e ? (m >= s and m < e) : (m >= s or m < e)
+    r
+
+// true if the 4H candle opening at t is "in London or NY" according to the chosen rule
+f_sweepInSess(int t) =>
+    bool ok = false
+    int n = sessRule == RULE_OVERLAP ? 4 : 1
+    for i = 0 to n - 1
+        int ti = t + i * 3600000
+        if (useLon and f_inSess(ti, lonSes, tzIn)) or (useNy and f_inSess(ti, nySes, tzIn))
+            ok := true
+    ok
+
+// nearest level beyond `ent` in direction `dir` among a, b, c -> [price, index 0/1/2 or -1]
+f_nearestLevel(int dir, float ent, float a, float b, float c) =>
+    float best = na
+    int   idx  = -1
+    if not na(a) and (dir == 1 ? a > ent : a < ent)
+        best := a
+        idx  := 0
+    if not na(b) and (dir == 1 ? b > ent : b < ent) and (na(best) or (dir == 1 ? b < best : b > best))
+        best := b
+        idx  := 1
+    if not na(c) and (dir == 1 ? c > ent : c < ent) and (na(best) or (dir == 1 ? c < best : c > best))
+        best := c
+        idx  := 2
+    [best, idx]
+
+f_qty(float ent, float stp) =>
+    float q = switch qtyMode
+        Q_FIX  => fixQty
+        Q_RISK => strategy.equity * riskPct / 100.0 / math.max(math.abs(ent - stp), syminfo.mintick)
+        => strategy.equity * eqPct / 100.0 / ent
+    math.max(math.floor(q * 100.0) / 100.0, 0.01)
+
+f_p(float v) =>
+    na(v) ? "—" : str.tostring(v, format.mintick)
+
+// ───────────────────── Higher-timeframe data (non-repainting) ─────────────────────
+// [1]/[2] offsets + lookahead_on = values of the last CLOSED 4H / daily candles, history and realtime alike.
+[h4O, h4H, h4L, h4C, h4T, h4PH, h4PL] = request.security(syminfo.tickerid, "240", [open[1], high[1], low[1], close[1], time[1], high[2], low[2]], lookahead = barmerge.lookahead_on)
+[pdH, pdL] = request.security(syminfo.tickerid, "D", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+
+int  h4TPrev = nz(h4T[1])
+bool newH4   = not na(h4T) and h4T != h4TPrev
+bool tfOK    = timeframe.in_seconds() < 14400
+
+// ───────────────────── Trading day & Asia session levels ─────────────────────
+int  dayKey     = year(time, tzIn) * 10000 + month(time, tzIn) * 100 + dayofmonth(time, tzIn)
+int  dayKeyPrev = nz(dayKey[1])
+var int tradesToday = 0
+if dayKey != dayKeyPrev
+    tradesToday := 0
+
+bool inAsia     = not na(time(timeframe.period, asiaSes, tzIn))
+bool inAsiaPrev = inAsia[1]
+var float curAsH = na
+var float curAsL = na
+var float asiaHi = na
+var float asiaLo = na
+if inAsia and not inAsiaPrev
+    curAsH := high
+    curAsL := low
+else if inAsia
+    curAsH := na(curAsH) ? high : math.max(curAsH, high)
+    curAsL := na(curAsL) ? low : math.min(curAsL, low)
+if not inAsia and inAsiaPrev
+    asiaHi := curAsH
+    asiaLo := curAsL
+
+// ───────────────────── Position / order state ─────────────────────
+float posNow  = strategy.position_size
+float posPrev = nz(posNow[1])
+int   ctNow   = strategy.closedtrades
+int   ctPrev  = nz(ctNow[1])
+
+var int   pendDir  = 0      // direction of a working (unfilled) entry order
+var int   pendBar  = na
+var int   actDir   = 0      // direction of the bracket being managed (pending or open)
+var float actEntry = na
+var float actStop  = na
+var float actTP    = na
+var float act1R    = na
+var float actQty   = na
+var bool  beOn     = false
+
+bool openedNow = posNow != 0 and posPrev == 0
+bool roundTrip = pendDir != 0 and posNow == 0 and posPrev == 0 and ctNow > ctPrev   // filled and stopped in one bar
+bool closedNow = (posNow == 0 and posPrev != 0) or roundTrip
+bool filledEvt = false
+
+if openedNow or roundTrip
+    tradesToday += 1
+    pendDir     := 0
+    filledEvt   := true
+    if openedNow
+        actEntry := strategy.position_avg_price
+        act1R    := actEntry + (actEntry - actStop)
+        actQty   := math.abs(posNow)
+        if showLabels
+            label.new(bar_index, actEntry, (actDir == 1 ? "BUY " : "SELL ") + f_p(actEntry) + "\nSL " + f_p(actStop) + "  TP " + f_p(actTP),
+                 color = actDir == 1 ? color.new(color.green, 10) : color.new(color.red, 10),
+                 style = actDir == 1 ? label.style_label_up : label.style_label_down,
+                 textcolor = color.white, size = size.tiny)
+        alert("Gold 4H sweep strategy: " + (actDir == 1 ? "LONG" : "SHORT") + " filled at " + f_p(actEntry) + ", SL " + f_p(actStop) + ", TP " + f_p(actTP), alert.freq_once_per_bar_close)
+
+if closedNow and not openedNow
+    actDir := 0
+    beOn   := false
+
+// partial at 1R done -> move stop to breakeven
+if usePartial and actDir != 0 and posNow != 0 and not beOn and not na(actQty) and math.abs(posNow) < actQty * 0.999
+    beOn := true
+
+// ───────────────────── 4H manipulation bias ─────────────────────
+bool bearManip = newH4 and h4H > h4PH and h4C < h4O and h4C < h4PH
+bool bullManip = newH4 and h4L < h4PL and h4C > h4O and h4C > h4PL
+bool sessOK    = f_sweepInSess(h4T)
+
+var int    biasDir   = 0
+var float  biasExt   = na    // sweep wick extreme (4H high for sells, 4H low for buys)
+var float  biasLvl   = na    // the swept previous 4H high/low
+var int    biasEnd   = na
+var string biasNote  = "none yet"
+bool biasFormed = false
+
+if (bearManip or bullManip) and sessOK
+    biasDir    := bearManip ? -1 : 1
+    biasExt    := bearManip ? h4H : h4L
+    biasLvl    := bearManip ? h4PH : h4PL
+    biasEnd    := time + biasHours * 3600000
+    biasFormed := true
+    biasNote   := "active"
+else if biasDir != 0
+    if (biasDir == -1 and high > biasExt) or (biasDir == 1 and low < biasExt)
+        biasDir  := 0
+        biasNote := "cancelled (sweep wick taken)"
+    else if time >= biasEnd
+        biasDir  := 0
+        biasNote := "expired"
+
+if biasFormed
+    if showLabels
+        label.new(h4T, biasDir == -1 ? h4H : h4L, biasDir == -1 ? "4H sweep ▼" : "4H sweep ▲", xloc = xloc.bar_time,
+             color = biasDir == -1 ? color.new(color.red, 20) : color.new(color.green, 20),
+             style = biasDir == -1 ? label.style_label_down : label.style_label_up,
+             textcolor = color.white, size = size.small)
+    alert("Gold 4H sweep strategy: " + (biasDir == 1 ? "BULLISH" : "BEARISH") + " 4H bias formed. Swept " + f_p(biasLvl) + ", wick " + f_p(biasExt), alert.freq_once_per_bar_close)
+
+// cancel a stale or opposite pending entry
+if pendDir != 0 and posNow == 0
+    bool oppBias = biasFormed and biasDir != pendDir
+    if bar_index - pendBar >= limitBars or oppBias
+        string cid = pendDir == 1 ? "Long" : "Short"
+        strategy.cancel(cid)
+        strategy.cancel(cid + " 1R")
+        strategy.cancel(cid + " TP/SL")
+        pendDir := 0
+        actDir  := 0
+
+// ───────────────────── LTF structure (CHoCH / BOS) ─────────────────────
+float pivH = ta.pivothigh(high, pivLen, pivLen)
+float pivL = ta.pivotlow(low, pivLen, pivLen)
+
+var float shPrice   = na
+var int   shBar     = na
+var bool  shLive    = false
+var float slPrice   = na
+var int   slBar     = na
+var bool  slLive    = false
+var int   structDir = 0
+
+if not na(pivH)
+    shPrice := pivH
+    shBar   := bar_index - pivLen
+    shLive  := true
+if not na(pivL)
+    slPrice := pivL
+    slBar   := bar_index - pivLen
+    slLive  := true
+
+bool   bullBreak = shLive and close > shPrice
+bool   bearBreak = slLive and close < slPrice
+string bullTag   = structDir == 1 ? "BOS" : "CHoCH"
+string bearTag   = structDir == -1 ? "BOS" : "CHoCH"
+if bullBreak
+    shLive    := false
+    structDir := 1
+if bearBreak
+    slLive    := false
+    structDir := -1
+
+// ───────────────────── Fair value gaps & inverse FVGs ─────────────────────
+bool bullFvgNow = bar_index >= 2 and low > high[2] and low - high[2] >= minFvg
+bool bearFvgNow = bar_index >= 2 and high < low[2] and low[2] - high >= minFvg
+
+var float bullFTop  = na
+var float bullFBot  = na
+var int   bullFBar  = na
+var bool  bullFLive = false
+var float bearFTop  = na
+var float bearFBot  = na
+var int   bearFBar  = na
+var bool  bearFLive = false
+
+if bullFvgNow
+    bullFTop  := low
+    bullFBot  := high[2]
+    bullFBar  := bar_index
+    bullFLive := true
+if bearFvgNow
+    bearFTop  := low[2]
+    bearFBot  := high
+    bearFBar  := bar_index
+    bearFLive := true
+
+bool ifvgUp = bearFLive and bar_index - bearFBar <= fvgAge and close > bearFTop   // close up through a bearish FVG
+bool ifvgDn = bullFLive and bar_index - bullFBar <= fvgAge and close < bullFBot   // close down through a bullish FVG
+if ifvgUp
+    bearFLive := false
+if ifvgDn
+    bullFLive := false
+
+// ───────────────────── Shift-leg extremes (ta.* called on every bar) ─────────────────────
+int lenUpS = na(shBar)    ? 1 : math.max(1, math.min(bar_index - shBar + 1, legMax))
+int lenDnS = na(slBar)    ? 1 : math.max(1, math.min(bar_index - slBar + 1, legMax))
+int lenUpF = na(bearFBar) ? 1 : math.max(1, math.min(bar_index - bearFBar + 3, legMax))
+int lenDnF = na(bullFBar) ? 1 : math.max(1, math.min(bar_index - bullFBar + 3, legMax))
+
+float upLoS  = ta.lowest(low, lenUpS)
+int   upLoSO = -ta.lowestbars(low, lenUpS)
+float upLoF  = ta.lowest(low, lenUpF)
+int   upLoFO = -ta.lowestbars(low, lenUpF)
+float dnHiS  = ta.highest(high, lenDnS)
+int   dnHiSO = -ta.highestbars(high, lenDnS)
+float dnHiF  = ta.highest(high, lenDnF)
+int   dnHiFO = -ta.highestbars(high, lenDnF)
+
+// ───────────────────── Trigger & order placement ─────────────────────
+bool trigUpS = useStruct and bullBreak
+bool trigUpF = useIfvg and ifvgUp
+bool trigDnS = useStruct and bearBreak
+bool trigDnF = useIfvg and ifvgDn
+bool trigL   = biasDir == 1 and (trigUpS or trigUpF)
+bool trigS   = biasDir == -1 and (trigDnS or trigDnF)
+bool canNew  = tfOK and posNow == 0 and pendDir == 0 and actDir == 0 and tradesToday < maxPerDay
+bool trigEvt = false
+bool placed  = false
+
+if trigL or trigS
+    int    d        = trigL ? 1 : -1
+    bool   byStruct = d == 1 ? trigUpS : trigDnS
+    string tTag     = byStruct ? (d == 1 ? bullTag : bearTag) : "iFVG"
+    float  legFar   = d == 1 ? (byStruct ? upLoS : upLoF) : (byStruct ? dnHiS : dnHiF)       // leg origin
+    int    legFarO  = d == 1 ? (byStruct ? upLoSO : upLoFO) : (byStruct ? dnHiSO : dnHiFO)   // bars back to origin
+    float  legNear  = d == 1 ? high : low                                                    // leg end (this bar)
+    float  rng      = legNear - legFar                                                       // signed
+    float  fibP     = legNear - rng * fibLvl
+    float  eqP      = legNear - rng * 0.5
+    trigEvt := true
+
+    if showLabels
+        label.new(bar_index, d == 1 ? low : high, tTag, color = color.new(color.orange, 10),
+             style = d == 1 ? label.style_label_up : label.style_label_down, textcolor = color.black, size = size.tiny)
+    alert("Gold 4H sweep strategy: " + (d == 1 ? "bullish " : "bearish ") + tTag + " trigger at " + f_p(close), alert.freq_once_per_bar_close)
+
+    if canNew
+        float  zTop  = na
+        float  zBot  = na
+        float  lim   = na
+        string zName = ""
+        float  fTop  = d == 1 ? bullFTop : bearFTop
+        float  fBot  = d == 1 ? bullFBot : bearFBot
+        int    fBar  = d == 1 ? bullFBar : bearFBar
+        bool   fOK   = not na(fBar) and fBar >= bar_index - legFarO
+
+        if conflType == CF_FVG and fOK
+            zTop  := fTop
+            zBot  := fBot
+            lim   := d == 1 ? fTop : fBot
+            zName := "FVG"
+        else if conflType == CF_OB
+            int obi = legFarO
+            for j = legFarO to math.min(legFarO + 10, 450)
+                if (d == 1 and close[j] < open[j]) or (d == -1 and close[j] > open[j])
+                    obi := j
+                    break
+            zTop  := high[obi]
+            zBot  := low[obi]
+            lim   := d == 1 ? zTop : zBot
+            zName := "OB"
+        else if conflType == CF_EQ
+            zTop  := math.max(eqP, fibP)
+            zBot  := math.min(eqP, fibP)
+            lim   := eqP
+            zName := "EQ 50%"
+        else
+            zTop  := math.max(eqP, fibP)
+            zBot  := math.min(eqP, fibP)
+            lim   := fibP
+            zName := conflType == CF_FIB ? "Fib " + str.tostring(fibLvl) : "Fib " + str.tostring(fibLvl) + " (no FVG)"
+
+        bool  isMkt = entryType == ENT_MARKET
+        float ent   = isMkt ? close : lim
+        float stp   = stopMode == SL_4H ? biasExt - d * stopBuf : legFar - d * stopBuf
+        float risk  = (ent - stp) * d
+
+        [lvl, lvlIdx] = f_nearestLevel(d, ent, d == 1 ? pdH : pdL, d == 1 ? asiaHi : asiaLo, d == 1 ? h4H : h4L)
+        bool   useLvl = not na(lvl) and math.abs(lvl - ent) >= minRR * risk
+        float  tp     = useLvl ? lvl : ent + d * fixRR * risk
+        string tpName = useLvl ? (lvlIdx == 0 ? (d == 1 ? "PDH" : "PDL") : lvlIdx == 1 ? (d == 1 ? "Asia H" : "Asia L") : (d == 1 ? "4H H" : "4H L")) : str.tostring(fixRR) + "R"
+
+        if not na(ent) and not na(stp) and risk > syminfo.mintick * 2
+            float q = f_qty(ent, stp)
+            pendDir  := d
+            pendBar  := bar_index
+            actDir   := d
+            actEntry := ent
+            actStop  := stp
+            actTP    := tp
+            act1R    := ent + d * risk
+            actQty   := q
+            beOn     := false
+            placed   := true
+            float limArg = isMkt ? na : ent
+            if d == 1
+                strategy.entry("Long", strategy.long, qty = q, limit = limArg, comment = "L " + (isMkt ? tTag : zName) + " → " + tpName)
+            else
+                strategy.entry("Short", strategy.short, qty = q, limit = limArg, comment = "S " + (isMkt ? tTag : zName) + " → " + tpName)
+            if showZone and not isMkt
+                box.new(bar_index, zTop, bar_index + limitBars, zBot, border_color = d == 1 ? color.green : color.red,
+                     bgcolor = d == 1 ? color.new(color.green, 80) : color.new(color.red, 80),
+                     text = zName, text_size = size.tiny, text_color = color.gray)
+
+// ───────────────────── Exits (refreshed every bar) ─────────────────────
+if actDir != 0
+    string eid = actDir == 1 ? "Long" : "Short"
+    float  sl  = beOn ? actEntry : actStop
+    if usePartial and not beOn
+        strategy.exit(eid + " 1R", eid, qty_percent = partialPct, limit = act1R, stop = sl, comment = "1R")
+    strategy.exit(eid + " TP/SL", eid, stop = sl, limit = actTP, comment = beOn ? "TP/BE" : "TP/SL")
+
+// ───────────────────── Visuals ─────────────────────
+plot(showLevels ? pdH : na, "Prev day high", color = color.new(color.teal, 0), style = plot.style_stepline, linewidth = 1)
+plot(showLevels ? pdL : na, "Prev day low", color = color.new(color.maroon, 0), style = plot.style_stepline, linewidth = 1)
+plot(showLevels ? asiaHi : na, "Asia high", color = color.new(color.purple, 30), style = plot.style_stepline, linewidth = 1)
+plot(showLevels ? asiaLo : na, "Asia low", color = color.new(color.purple, 30), style = plot.style_stepline, linewidth = 1)
+plot(posNow != 0 ? (beOn ? actEntry : actStop) : na, "Active stop", color = color.red, style = plot.style_linebr, linewidth = 1)
+plot(posNow != 0 ? actTP : na, "Active target", color = color.green, style = plot.style_linebr, linewidth = 1)
+bgcolor(showBias and biasDir == 1 ? color.new(color.green, 92) : showBias and biasDir == -1 ? color.new(color.red, 92) : na, title = "Active bias")
+
+var table tb = table.new(position.top_right, 2, 9, bgcolor = color.new(color.black, 20), border_color = color.gray, border_width = 1, frame_color = color.gray, frame_width = 1)
+if showTable and barstate.islast
+    string bTxt = biasDir == 1 ? "BULLISH (buy)" : biasDir == -1 ? "BEARISH (sell)" : "None — " + biasNote
+    color  bCol = biasDir == 1 ? color.lime : biasDir == -1 ? color.red : color.silver
+    string oTxt = posNow > 0 ? "Long open" : posNow < 0 ? "Short open" : pendDir != 0 ? "Limit @ " + f_p(actEntry) : "Flat"
+    table.cell(tb, 0, 0, tfOK ? "4H Sweep + LTF" : "Use 5m/15m!", text_color = tfOK ? color.white : color.orange, text_size = size.small)
+    table.cell(tb, 1, 0, "", text_size = size.small)
+    table.cell(tb, 0, 1, "Bias", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 1, bTxt, text_color = bCol, text_size = size.small)
+    table.cell(tb, 0, 2, "Sweep wick / level", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 2, f_p(biasExt) + " / " + f_p(biasLvl), text_color = color.white, text_size = size.small)
+    table.cell(tb, 0, 3, "Bias ends", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 3, biasDir != 0 ? str.format_time(biasEnd, "dd MMM HH:mm", tzIn) : "—", text_color = color.white, text_size = size.small)
+    table.cell(tb, 0, 4, "PDH / PDL", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 4, f_p(pdH) + " / " + f_p(pdL), text_color = color.white, text_size = size.small)
+    table.cell(tb, 0, 5, "Asia H / L", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 5, f_p(asiaHi) + " / " + f_p(asiaLo), text_color = color.white, text_size = size.small)
+    table.cell(tb, 0, 6, "Last 4H H / L", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 6, f_p(h4H) + " / " + f_p(h4L), text_color = color.white, text_size = size.small)
+    table.cell(tb, 0, 7, "Trades today", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 7, str.tostring(tradesToday) + " / " + str.tostring(maxPerDay), text_color = color.white, text_size = size.small)
+    table.cell(tb, 0, 8, "Order", text_color = color.white, text_size = size.small)
+    table.cell(tb, 1, 8, oTxt, text_color = color.white, text_size = size.small)

@@ -1,0 +1,15 @@
+{
+  "name": "kenyan-avalara",
+  "private": true,
+  "packageManager": "pnpm@9.0.0",
+  "scripts": {
+    "dev:api": "pnpm --filter api start:dev",
+    "dev:web": "pnpm --filter web dev",
+    "migrate:dev": "pnpm --filter api exec prisma migrate dev",
+    "migrate:deploy": "pnpm --filter api exec prisma migrate deploy",
+    "migrate:generate": "pnpm --filter api exec prisma generate",
+    "db:seed": "pnpm --filter api exec prisma db seed",
+    "test:api": "pnpm --filter api test",
+    "test:e2e": "pnpm --filter api test:e2e"
+  }
+}

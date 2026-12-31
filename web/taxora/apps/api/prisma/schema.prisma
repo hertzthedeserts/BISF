@@ -1,0 +1,901 @@
+// Taxora — Phase 1 schema.
+// Every later phase (invoices, tax rules, eTIMS, reconciliation, permits)
+// ADDS models here and runs `pnpm migrate:dev` — never edits existing
+// tables destructively. See README.md "Running updates / migrations".
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Tenancy
+// ---------------------------------------------------------------------------
+
+model Tenant {
+  id        String       @id @default(uuid())
+  name      String
+  slug      String       @unique
+  status    TenantStatus @default(ACTIVE)
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+
+  users     User[]
+  roles     Role[]
+  auditLogs AuditLog[]
+  sessions  Session[]
+
+  // Phase 2
+  customers         Customer[]
+  products          Product[]
+  invoices          Invoice[]
+  invoiceLines      InvoiceLine[]
+  documentSequences DocumentSequence[]
+
+  // Phase 3
+  etimsDevice      EtimsDevice?
+  etimsSubmissions EtimsSubmission[]
+
+  // Phase 4
+  paymentAccounts    PaymentAccount[]
+  statementImports   StatementImport[]
+  statementLines     StatementLine[]
+  paymentAllocations PaymentAllocation[]
+
+  // Phase 5
+  businessLocations BusinessLocation[]
+  permits           Permit[]
+  permitDocuments   PermitDocument[]
+
+  // Phase 6
+  subscription    Subscription?
+  billingInvoices BillingInvoice[]
+
+  // Phase 7
+  suspendedAt      DateTime?
+  suspensionReason String?
+  apiKeys          ApiKey[]
+  ssoConnection    SsoConnection?
+
+  @@map("tenants")
+}
+
+enum TenantStatus {
+  ACTIVE
+  SUSPENDED
+  CLOSED
+}
+
+// ---------------------------------------------------------------------------
+// Users, roles, permissions (RBAC)
+// ---------------------------------------------------------------------------
+
+model User {
+  id       String @id @default(uuid())
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  email        String
+  passwordHash String
+  fullName     String?
+  isActive     Boolean @default(true)
+
+  mfaEnabled Boolean @default(false)
+  mfaSecret  String? // encrypted at rest by the app layer, never logged
+
+  // Phase 7: identity-provider links
+  externalId String? // SCIM externalId from the tenant's IdP
+  authSource String  @default("PASSWORD") // PASSWORD | SCIM | SSO (how the account was created)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  roles     UserRole[]
+  sessions  Session[]
+  auditLogs AuditLog[]
+
+  // A user's email is unique WITHIN a tenant, not globally — one person
+  // can exist in multiple tenants with the same email.
+  @@unique([tenantId, email])
+  @@unique([tenantId, externalId])
+  @@index([tenantId])
+  @@map("users")
+}
+
+model Role {
+  id       String @id @default(uuid())
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  name        String // e.g. "OWNER", "ADMIN", "ACCOUNTANT", "STAFF"
+  description String?
+  isSystem    Boolean @default(false) // seeded roles that can't be deleted
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  permissions RolePermission[]
+  users       UserRole[]
+
+  @@unique([tenantId, name])
+  @@index([tenantId])
+  @@map("roles")
+}
+
+model Permission {
+  id          String  @id @default(uuid())
+  key         String  @unique // e.g. "invoices:create", "users:manage"
+  description String?
+
+  roles RolePermission[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permissionId String
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+model UserRole {
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  roleId String
+  role   Role   @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([userId, roleId])
+  @@map("user_roles")
+}
+
+// ---------------------------------------------------------------------------
+// Sessions / refresh tokens
+// ---------------------------------------------------------------------------
+
+model Session {
+  id       String @id @default(uuid())
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  userId   String
+  user     User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  refreshTokenHash String
+  userAgent        String?
+  ipAddress        String?
+  revokedAt        DateTime?
+  expiresAt        DateTime
+
+  createdAt DateTime @default(now())
+
+  @@index([tenantId])
+  @@index([userId])
+  @@map("sessions")
+}
+
+// ---------------------------------------------------------------------------
+// Audit log — append-only, every later phase writes to this table
+// ---------------------------------------------------------------------------
+
+model AuditLog {
+  id       String  @id @default(uuid())
+  tenantId String
+  tenant   Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  userId   String?
+  user     User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  action        String // e.g. "USER_CREATED", "ROLE_CHANGED", "LOGIN_FAILED"
+  resourceType  String? // e.g. "User", "Invoice"
+  resourceId    String?
+  previousState Json?
+  newState      Json?
+
+  ipAddress     String?
+  userAgent     String?
+  correlationId String?
+
+  createdAt DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+  @@index([resourceType, resourceId])
+  @@map("audit_logs")
+}
+
+// ===========================================================================
+// PHASE 2 — Invoice engine
+// Rules: money is Decimal (never float); issued documents are immutable;
+// corrections are credit/debit notes, never edits.
+// ===========================================================================
+
+enum TaxCategory {
+  STANDARD
+  ZERO_RATED
+  EXEMPT
+}
+
+enum RuleStatus {
+  ACTIVE
+  RETIRED
+}
+
+enum DocumentType {
+  INVOICE
+  CREDIT_NOTE
+  DEBIT_NOTE
+}
+
+enum DocumentStatus {
+  DRAFT
+  ISSUED
+}
+
+// NOT_SUBMITTED: draft, or issued while the tenant had no active eTIMS device.
+// PENDING: queued / being retried. SUBMITTED: KRA (or the simulator) returned
+// a receipt. FAILED: gave up — needs a fix and a manual retry.
+enum EtimsStatus {
+  NOT_SUBMITTED
+  PENDING
+  SUBMITTED
+  FAILED
+}
+
+model Customer {
+  id       String @id @default(uuid())
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  name     String
+  kraPin   String?
+  email    String?
+  phone    String?
+  address  String?
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  invoices Invoice[]
+
+  @@unique([tenantId, kraPin])
+  @@index([tenantId])
+  @@map("customers")
+}
+
+model Product {
+  id       String @id @default(uuid())
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  sku         String?
+  name        String
+  description String?
+  unitPrice   Decimal     @db.Decimal(18, 2) // VAT-exclusive
+  taxCategory TaxCategory @default(STANDARD)
+  isActive    Boolean     @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  lines InvoiceLine[]
+
+  @@unique([tenantId, sku])
+  @@index([tenantId])
+  @@map("products")
+}
+
+// Versioned, platform-wide tax configuration. Rates live in DATA (seeded),
+// never in code, so a Finance Act change is a new row, not a redeploy.
+model TaxRule {
+  id             String      @id @default(uuid())
+  taxType        String      @default("VAT")
+  category       TaxCategory
+  rate           Decimal     @db.Decimal(7, 4) // percent, e.g. 16.0000
+  effectiveFrom  DateTime
+  effectiveUntil DateTime?
+  status         RuleStatus  @default(ACTIVE)
+  createdAt      DateTime    @default(now())
+
+  lines InvoiceLine[]
+
+  @@unique([taxType, category, effectiveFrom])
+  @@map("tax_rules")
+}
+
+// One table for invoices, credit notes and debit notes (type column).
+// Credit/debit notes point at the invoice they adjust.
+model Invoice {
+  id       String @id @default(uuid())
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  type   DocumentType
+  status DocumentStatus @default(DRAFT)
+  number String? // assigned at issue time, per-tenant sequence
+
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id])
+
+  originalInvoiceId String?
+  originalInvoice   Invoice?  @relation("Adjustments", fields: [originalInvoiceId], references: [id])
+  adjustments       Invoice[] @relation("Adjustments")
+
+  issueDate     DateTime
+  currency      String   @default("KES")
+  subtotal      Decimal  @db.Decimal(18, 2) // net, after discounts
+  discountTotal Decimal  @db.Decimal(18, 2)
+  taxTotal      Decimal  @db.Decimal(18, 2)
+  total         Decimal  @db.Decimal(18, 2)
+  notes         String?
+
+  etimsStatus     EtimsStatus         @default(NOT_SUBMITTED)
+  etimsSubmission EtimsSubmission?
+  allocations     PaymentAllocation[]
+
+  createdById String
+  createdAt   DateTime  @default(now())
+  issuedAt    DateTime?
+
+  lines InvoiceLine[]
+
+  @@unique([tenantId, type, number])
+  @@index([tenantId, status])
+  @@index([tenantId, customerId])
+  @@map("invoices")
+}
+
+model InvoiceLine {
+  id        String  @id @default(uuid())
+  tenantId  String
+  tenant    Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  invoiceId String
+  invoice   Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  productId String?
+  product   Product? @relation(fields: [productId], references: [id])
+
+  description String
+  quantity    Decimal @db.Decimal(18, 4)
+  unitPrice   Decimal @db.Decimal(18, 2)
+  discount    Decimal @db.Decimal(18, 2)
+
+  taxCategory TaxCategory
+  taxRuleId   String // exactly which rule version was applied (audit)
+  taxRule     TaxRule     @relation(fields: [taxRuleId], references: [id])
+  taxRate     Decimal     @db.Decimal(7, 4) // snapshot of the rate used
+
+  netAmount   Decimal @db.Decimal(18, 2)
+  taxAmount   Decimal @db.Decimal(18, 2)
+  grossAmount Decimal @db.Decimal(18, 2)
+  explanation String // human-readable calculation trail
+
+  @@index([tenantId])
+  @@index([invoiceId])
+  @@map("invoice_lines")
+}
+
+// Gap-free-ish per-tenant document numbering; incremented atomically.
+model DocumentSequence {
+  tenantId   String
+  tenant     Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  type       DocumentType
+  lastNumber Int          @default(0)
+
+  @@id([tenantId, type])
+  @@map("document_sequences")
+}
+
+// ===========================================================================
+// PHASE 3 — eTIMS (KRA electronic Tax Invoice Management System)
+// Every issued document is queued for submission; KRA's receipt data is
+// stored here and printed on the PDF. See docs/ETIMS.md.
+// ===========================================================================
+
+enum EtimsMode {
+  SIMULATOR // local fake control unit — receipts are NEVER valid tax documents
+  OSCU // KRA Online Sales Control Unit API
+}
+
+enum EtimsDeviceStatus {
+  NOT_INITIALIZED
+  ACTIVE
+}
+
+// One control-unit registration per tenant (single branch for now).
+model EtimsDevice {
+  id       String @id @default(uuid())
+  tenantId String @unique
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  mode         EtimsMode         @default(SIMULATOR)
+  kraPin       String // seller TIN ("tin" in the OSCU API)
+  branchId     String            @default("00") // "bhfId"
+  deviceSerial String // "dvcSrlNo", issued by KRA on OSCU approval
+  status       EtimsDeviceStatus @default(NOT_INITIALIZED)
+
+  sdcId           String? // control unit ID returned on initialization
+  mrcNo           String?
+  cmcKeyEncrypted String? // AES-256-GCM; never returned by the API or logged
+  lastInvoiceNo   Int       @default(0) // trader invoice counter sent to KRA
+  initializedAt   DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  submissions EtimsSubmission[]
+
+  @@map("etims_devices")
+}
+
+// One row per issued document. Created in the same transaction that issues
+// the document, so an issued document can never be "forgotten".
+model EtimsSubmission {
+  id        String      @id @default(uuid())
+  tenantId  String
+  tenant    Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  invoiceId String      @unique
+  invoice   Invoice     @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  deviceId  String
+  device    EtimsDevice @relation(fields: [deviceId], references: [id])
+
+  // Snapshots taken at enqueue time, so retries always resend the same
+  // number to the same control unit, and simulated receipts stay marked.
+  mode            EtimsMode
+  sdcId           String
+  traderInvoiceNo Int
+
+  status        EtimsStatus @default(PENDING)
+  attempts      Int         @default(0)
+  nextAttemptAt DateTime    @default(now())
+  lockedUntil   DateTime? // worker claim; stale locks expire on their own
+  lastError     String?
+
+  requestPayload  Json? // what was sent (contains no secrets)
+  responsePayload Json? // what KRA returned
+
+  receiptNo        Int? // rcptNo
+  totalReceiptNo   Int? // totRcptNo
+  internalData     String? // intrlData
+  receiptSignature String? // rcptSign
+  cuInvoiceNo      String? // "<sdcId>/<rcptNo>", printed on the invoice
+  sdcDateTime      String? // control unit timestamp (yyyyMMddHHmmss)
+  qrData           String? // encoded into the QR code on the PDF
+  submittedAt      DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([sdcId, traderInvoiceNo])
+  @@index([status, nextAttemptAt])
+  @@index([tenantId, status])
+  @@map("etims_submissions")
+}
+
+// ===========================================================================
+// PHASE 4 — Payment reconciliation (M-Pesa + bank statements)
+// Money in arrives as statement lines; allocations tie (part of) a line to
+// (part of) an issued invoice or debit note. Invoices themselves never
+// change — paid/balance is always computed from allocations.
+// See docs/RECONCILIATION.md.
+// ===========================================================================
+
+enum PaymentAccountKind {
+  MPESA
+  BANK
+}
+
+enum StatementFormat {
+  MPESA_CSV
+  BANK_CSV
+}
+
+enum StatementLineStatus {
+  UNMATCHED // nothing allocated yet
+  PARTIAL // some of the amount allocated
+  MATCHED // fully allocated
+  IGNORED // not a customer payment (owner top-up, transfer, refund...)
+}
+
+enum AllocationMethod {
+  AUTO // reference contained the document number
+  MANUAL // a person chose it (incl. accepting a suggestion)
+}
+
+model PaymentAccount {
+  id       String @id @default(uuid())
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  kind       PaymentAccountKind
+  name       String // e.g. "M-Pesa Paybill 123456", "Equity current account"
+  identifier String? // paybill/till number or bank account number
+  currency   String             @default("KES")
+  isActive   Boolean            @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  imports StatementImport[]
+  lines   StatementLine[]
+
+  @@unique([tenantId, name])
+  @@index([tenantId])
+  @@map("payment_accounts")
+}
+
+model StatementImport {
+  id        String         @id @default(uuid())
+  tenantId  String
+  tenant    Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  accountId String
+  account   PaymentAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  format           StatementFormat
+  fileName         String
+  fileSha256       String // the same file can't be imported twice
+  rowCount         Int // data rows in the file
+  importedCount    Int // new money-in lines
+  duplicateCount   Int // already imported (overlapping statements)
+  skippedCount     Int // money out, failed/reversed, zero amounts
+  autoMatchedCount Int             @default(0)
+
+  createdById String
+  createdAt   DateTime @default(now())
+
+  lines StatementLine[]
+
+  @@unique([accountId, fileSha256])
+  @@index([tenantId, createdAt])
+  @@map("statement_imports")
+}
+
+model StatementLine {
+  id        String          @id @default(uuid())
+  tenantId  String
+  tenant    Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  accountId String
+  account   PaymentAccount  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  importId  String
+  import    StatementImport @relation(fields: [importId], references: [id], onDelete: Cascade)
+
+  externalRef       String // M-Pesa receipt no. / bank ref, or a stable hash when the bank gives none
+  transactionDate   DateTime
+  amount            Decimal  @db.Decimal(18, 2) // money in, always > 0
+  reference         String? // what the payer typed: paybill account no. / bank reference
+  description       String?
+  counterpartyName  String?
+  counterpartyPhone String? // may be masked by Safaricom, e.g. 2547****678
+
+  status          StatementLineStatus @default(UNMATCHED)
+  allocatedAmount Decimal             @default(0) @db.Decimal(18, 2)
+  ignoredReason   String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  allocations PaymentAllocation[]
+
+  @@unique([accountId, externalRef])
+  @@index([tenantId, status])
+  @@index([tenantId, transactionDate])
+  @@map("statement_lines")
+}
+
+model PaymentAllocation {
+  id        String        @id @default(uuid())
+  tenantId  String
+  tenant    Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  lineId    String
+  line      StatementLine @relation(fields: [lineId], references: [id], onDelete: Cascade)
+  invoiceId String
+  invoice   Invoice       @relation(fields: [invoiceId], references: [id])
+
+  amount      Decimal          @db.Decimal(18, 2)
+  method      AllocationMethod
+  note        String? // why it matched, e.g. "Reference contains INV-000012"
+  createdById String? // null for automatic matches
+
+  createdAt DateTime @default(now())
+
+  @@index([tenantId])
+  @@index([invoiceId])
+  @@index([lineId])
+  @@map("payment_allocations")
+}
+
+// ===========================================================================
+// PHASE 5 — County permits and licences
+// A compliance tracker: where the business operates, which permits each
+// site holds, when they expire, what was paid, and a scan of each permit.
+// Nothing is filed with counties automatically. See docs/PERMITS.md.
+// ===========================================================================
+
+enum PermitKind {
+  SINGLE_BUSINESS_PERMIT
+  FIRE_SAFETY
+  PUBLIC_HEALTH
+  FOOD_HYGIENE
+  SIGNAGE_ADVERTISING
+  LIQUOR_LICENCE
+  OTHER
+}
+
+model BusinessLocation {
+  id       String @id @default(uuid())
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  name     String // e.g. "Head office", "Kisumu branch"
+  county   String // one of the 47 counties (validated in code)
+  town     String?
+  address  String?
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  permits Permit[]
+
+  @@unique([tenantId, name])
+  @@index([tenantId])
+  @@map("business_locations")
+}
+
+model Permit {
+  id         String           @id @default(uuid())
+  tenantId   String
+  tenant     Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  locationId String
+  location   BusinessLocation @relation(fields: [locationId], references: [id])
+
+  kind             PermitKind
+  name             String // label shown to people, e.g. "Single Business Permit 2026"
+  issuingAuthority String // e.g. "Nairobi City County"
+  permitNumber     String? // null while applied for but not yet issued
+  validFrom        DateTime?
+  validUntil       DateTime? // null = applied, not issued yet
+  feePaid          Decimal?   @db.Decimal(18, 2)
+  feePaidOn        DateTime?
+  paymentReference String? // county receipt / M-Pesa code
+  renewalLeadDays  Int        @default(30) // warn this many days before expiry
+  notes            String?
+
+  // Renewal chain: the new permit points at the one it replaces.
+  replacesPermitId String? @unique
+  replacesPermit   Permit? @relation("Renewals", fields: [replacesPermitId], references: [id])
+  replacedBy       Permit? @relation("Renewals")
+
+  createdById String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  documents PermitDocument[]
+
+  @@index([tenantId, validUntil])
+  @@index([tenantId, locationId])
+  @@map("permits")
+}
+
+// Scans/PDFs of permits. Stored in the database (bytea) for now: small,
+// few per tenant, and backed up with everything else. Move to object
+// storage when volumes grow.
+model PermitDocument {
+  id       String @id @default(uuid())
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  permitId String
+  permit   Permit @relation(fields: [permitId], references: [id], onDelete: Cascade)
+
+  fileName  String
+  mimeType  String // checked against the file's magic bytes
+  sizeBytes Int
+  sha256    String
+  data      Bytes
+
+  createdById String
+  createdAt   DateTime @default(now())
+
+  @@index([tenantId])
+  @@index([permitId])
+  @@map("permit_documents")
+}
+
+// ===========================================================================
+// PHASE 6 — Billing & subscriptions (what the PLATFORM charges each tenant)
+// Separate from the tenants' own invoicing above. Plans are data, not code.
+// Status is re-derived from dates and invoices; see docs/BILLING.md.
+// ===========================================================================
+
+model Plan {
+  id                   String   @id @default(uuid())
+  code                 String   @unique // STARTER, GROWTH, BUSINESS
+  name                 String
+  description          String?
+  priceMonthly         Decimal  @db.Decimal(18, 2) // KES, VAT-exclusive
+  // null = unlimited
+  maxDocumentsPerMonth Int?
+  maxPaymentAccounts   Int?
+  maxLocations         Int?
+  maxUsers             Int?
+  isPublic             Boolean  @default(true)
+  sortOrder            Int      @default(0)
+  createdAt            DateTime @default(now())
+
+  subscriptions   Subscription[]   @relation("CurrentPlan")
+  pendingFor      Subscription[]   @relation("PendingPlan")
+  billingInvoices BillingInvoice[]
+
+  @@map("plans")
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELLED
+}
+
+model Subscription {
+  id            String  @id @default(uuid())
+  tenantId      String  @unique
+  tenant        Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  planId        String
+  plan          Plan    @relation("CurrentPlan", fields: [planId], references: [id])
+  pendingPlanId String? // switches at the next period start
+  pendingPlan   Plan?   @relation("PendingPlan", fields: [pendingPlanId], references: [id])
+
+  status             SubscriptionStatus @default(TRIALING)
+  trialEndsAt        DateTime
+  currentPeriodStart DateTime? // null while trialing
+  currentPeriodEnd   DateTime?
+  cancelAtPeriodEnd  Boolean            @default(false)
+  cancelledAt        DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  invoices BillingInvoice[]
+
+  @@map("subscriptions")
+}
+
+enum BillingInvoiceStatus {
+  OPEN
+  PAID
+  VOID
+}
+
+model BillingInvoice {
+  id             String       @id @default(uuid())
+  number         String       @unique // KA-000001, platform-wide sequence
+  tenantId       String
+  tenant         Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  subscriptionId String
+  subscription   Subscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  planId         String
+  plan           Plan         @relation(fields: [planId], references: [id])
+
+  periodStart      DateTime
+  periodEnd        DateTime
+  amount           Decimal              @db.Decimal(18, 2) // VAT-exclusive
+  vatRate          Decimal              @db.Decimal(7, 4)
+  vatAmount        Decimal              @db.Decimal(18, 2)
+  total            Decimal              @db.Decimal(18, 2)
+  status           BillingInvoiceStatus @default(OPEN)
+  dueAt            DateTime
+  paidAt           DateTime?
+  paymentMethod    String? // SIMULATED, MPESA, BANK (recorded by a platform admin)
+  paymentReference String?
+
+  createdAt DateTime @default(now())
+
+  @@unique([subscriptionId, periodStart]) // one invoice per period, even if two workers race
+  @@index([tenantId, status])
+  @@map("billing_invoices")
+}
+
+// Platform-wide counters (e.g. billing invoice numbers), incremented atomically.
+model PlatformCounter {
+  key   String @id
+  value Int    @default(0)
+
+  @@map("platform_counters")
+}
+
+// ===========================================================================
+// PHASE 7 — Platform administration and enterprise identity
+// See docs/PLATFORM_ADMIN.md and docs/ENTERPRISE.md.
+// ===========================================================================
+
+// Platform staff. A separate table and a separate token secret from tenant
+// users: a tenant token can never reach the admin API and vice versa.
+model PlatformAdmin {
+  id           String    @id @default(uuid())
+  email        String    @unique
+  passwordHash String
+  fullName     String?
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+
+  auditLogs PlatformAuditLog[]
+
+  @@map("platform_admins")
+}
+
+// Append-only log of everything platform admins do (and failed admin logins).
+model PlatformAuditLog {
+  id             String         @id @default(uuid())
+  adminId        String?
+  admin          PlatformAdmin? @relation(fields: [adminId], references: [id], onDelete: SetNull)
+  action         String
+  targetTenantId String?
+  details        Json?
+  ipAddress      String?
+  createdAt      DateTime       @default(now())
+
+  @@index([createdAt])
+  @@index([targetTenantId])
+  @@map("platform_audit_logs")
+}
+
+enum ApiKeyKind {
+  API // ka_live_…  calls the normal API with a fixed permission set
+  SCIM // ka_scim_…  only the /scim/v2 endpoints
+}
+
+model ApiKey {
+  id          String     @id @default(uuid())
+  tenantId    String
+  tenant      Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  kind        ApiKeyKind
+  name        String
+  prefix      String // first characters, shown so people can tell keys apart
+  keyHash     String     @unique // SHA-256 of the full key; the key itself is shown once and never stored
+  permissions String[] // API keys: a subset of the creator's permissions at creation time
+  createdById String // acts as this user (audit trail, created-by fields)
+  expiresAt   DateTime?
+  lastUsedAt  DateTime?
+  revokedAt   DateTime?
+  createdAt   DateTime   @default(now())
+
+  @@index([tenantId])
+  @@map("api_keys")
+}
+
+model SsoConnection {
+  id                    String   @id @default(uuid())
+  tenantId              String   @unique
+  tenant                Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  issuer                String // OIDC issuer URL, e.g. https://login.microsoftonline.com/<tenant>/v2.0
+  clientId              String
+  clientSecretEncrypted String // AES-256-GCM (same key as eTIMS secrets); never returned
+  allowedDomains        String[] // email domains allowed to sign in; empty = any
+  autoProvision         Boolean  @default(false) // create unknown users on first SSO login
+  defaultRole           String   @default("STAFF")
+  enforced              Boolean  @default(false) // password login off (OWNER keeps it, as break-glass)
+  enabled               Boolean  @default(true)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@map("sso_connections")
+}
+
+// One row per SSO login in progress (state, nonce, PKCE verifier). Single use, 10 minutes.
+model SsoLoginState {
+  id           String   @id // the OAuth `state` value (random)
+  tenantId     String
+  nonce        String
+  codeVerifier String
+  expiresAt    DateTime
+  createdAt    DateTime @default(now())
+
+  @@index([expiresAt])
+  @@map("sso_login_states")
+}
